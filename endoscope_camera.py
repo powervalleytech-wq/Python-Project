@@ -21,17 +21,10 @@ Keys in the viewer window:
     o        rotate 90 degrees
     + / -    digital zoom in / out
     i        toggle on-screen info overlay
-    f        toggle face recognition
     n        switch to the next camera
-    e        enroll the largest face in view (asks for a name in the terminal)
 
-Face recognition uses OpenCV's YuNet detector and SFace recognizer. The two
-model files are downloaded into --models on first use. Known people are read
-from --faces, one sub-folder per person containing photos of their face:
-    faces/Alice/1.jpg
-    faces/Bob/photo.png
-
-Requires: pip install opencv-python numpy   (OpenCV 4.5.4 or newer)
+Requires: pip install opencv-python
+Optional on Windows: pip install pygrabber   (shows camera names)
 """
 
 import argparse
@@ -39,22 +32,10 @@ import os
 import platform
 import sys
 import time
-import urllib.request
 from datetime import datetime
 
 import cv2
-import numpy as np
 
-MODEL_BASE_URL = "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/"
-DETECTOR_MODEL = "face_detection_yunet_2023mar.onnx"
-RECOGNIZER_MODEL = "face_recognition_sface_2021dec.onnx"
-MODEL_URLS = {
-    DETECTOR_MODEL: MODEL_BASE_URL + "face_detection_yunet/" + DETECTOR_MODEL,
-    RECOGNIZER_MODEL: MODEL_BASE_URL + "face_recognition_sface/" + RECOGNIZER_MODEL,
-}
-# Cosine similarity above which two SFace embeddings are the same person.
-MATCH_THRESHOLD = 0.363
-IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp")
 # Name fragments of laptop/built-in webcams, skipped when auto-picking a camera.
 BUILT_IN_CAMERA_HINTS = ("integrated", "built-in", "builtin", "internal", "facetime",
                          "truevision", "user facing", "front", "ir camera")
@@ -188,119 +169,6 @@ def timestamp():
     return datetime.now().strftime("%Y%m%d_%H%M%S")
 
 
-def ensure_model(models_dir, filename):
-    """Return the path to a model file, downloading it if it is missing."""
-    path = os.path.join(models_dir, filename)
-    # Guard against a Git LFS pointer file left by a bad download.
-    if os.path.exists(path) and os.path.getsize(path) > 10000:
-        return path
-    os.makedirs(models_dir, exist_ok=True)
-    print(f"Downloading {filename} ...")
-    tmp_path = path + ".part"
-    urllib.request.urlretrieve(MODEL_URLS[filename], tmp_path)
-    os.replace(tmp_path, path)
-    return path
-
-
-class FaceRecognizer:
-    """Detects faces with YuNet and identifies them with SFace embeddings."""
-
-    def __init__(self, models_dir, faces_dir, threshold=MATCH_THRESHOLD):
-        self.faces_dir = faces_dir
-        self.threshold = threshold
-        self.detector = cv2.FaceDetectorYN.create(
-            ensure_model(models_dir, DETECTOR_MODEL), "", (320, 320), 0.8, 0.3, 5000)
-        self.recognizer = cv2.FaceRecognizerSF.create(
-            ensure_model(models_dir, RECOGNIZER_MODEL), "")
-        self.known = []  # list of (name, embedding)
-        self.load_known_faces()
-
-    def detect(self, frame):
-        h, w = frame.shape[:2]
-        self.detector.setInputSize((w, h))
-        _, faces = self.detector.detect(frame)
-        return [] if faces is None else list(faces)
-
-    def embed(self, frame, face):
-        aligned = self.recognizer.alignCrop(frame, face)
-        return aligned, self.recognizer.feature(aligned)
-
-    def load_known_faces(self):
-        self.known = []
-        if not os.path.isdir(self.faces_dir):
-            return
-        for name in sorted(os.listdir(self.faces_dir)):
-            person_dir = os.path.join(self.faces_dir, name)
-            if not os.path.isdir(person_dir):
-                continue
-            for filename in sorted(os.listdir(person_dir)):
-                if not filename.lower().endswith(IMAGE_EXTENSIONS):
-                    continue
-                image = cv2.imread(os.path.join(person_dir, filename))
-                if image is None:
-                    continue
-                faces = self.detect(image)
-                if not faces:
-                    print(f"No face found in {name}/{filename}, skipping.")
-                    continue
-                largest = max(faces, key=lambda f: f[2] * f[3])
-                self.known.append((name, self.embed(image, largest)[1]))
-        people = sorted({name for name, _ in self.known})
-        print(f"Loaded {len(self.known)} face image(s) for {len(people)} person(s): "
-              f"{', '.join(people) or 'none'}")
-
-    def identify(self, embedding):
-        best_name, best_score = "Unknown", 0.0
-        for name, known_embedding in self.known:
-            score = self.recognizer.match(embedding, known_embedding,
-                                          cv2.FaceRecognizerSF_FR_COSINE)
-            if score > best_score:
-                best_name, best_score = name, score
-        if best_score < self.threshold:
-            return "Unknown", best_score
-        return best_name, best_score
-
-    def recognize(self, frame):
-        """Return a list of (box, name, score) for every face in the frame."""
-        results = []
-        for face in self.detect(frame):
-            _, embedding = self.embed(frame, face)
-            name, score = self.identify(embedding)
-            results.append((face[:4].astype(int), name, score))
-        return results
-
-    def enroll(self, frame, name):
-        """Save the largest face in the frame under faces/<name>/ and remember it."""
-        faces = self.detect(frame)
-        if not faces:
-            return False
-        largest = max(faces, key=lambda f: f[2] * f[3])
-        _, embedding = self.embed(frame, largest)
-        person_dir = os.path.join(self.faces_dir, name)
-        os.makedirs(person_dir, exist_ok=True)
-        # Save the full frame so the face is re-detected the same way on reload.
-        cv2.imwrite(os.path.join(person_dir, f"{timestamp()}.jpg"), frame)
-        self.known.append((name, embedding))
-        return True
-
-
-def draw_faces(frame, results):
-    for (x, y, w, h), name, score in results:
-        color = (0, 200, 0) if name != "Unknown" else (0, 0, 255)
-        cv2.rectangle(frame, (x, y), (x + w, y + h), color, 2)
-        label = f"{name} {score:.2f}"
-        cv2.putText(frame, label, (x, max(y - 8, 15)), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.6, color, 2, cv2.LINE_AA)
-
-
-def load_face_recognizer(args):
-    try:
-        return FaceRecognizer(args.models, args.faces)
-    except Exception as exc:  # download failure, missing OpenCV support, bad model
-        print(f"Face recognition unavailable: {exc}")
-        return None
-
-
 def report_opened(cap, index, names):
     actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -336,12 +204,6 @@ def run(args):
     rotation = 0
     zoom = 1.0
     show_info = True
-    face_recognizer = None
-    face_enabled = False
-    face_results = []
-    if args.recognize:
-        face_recognizer = load_face_recognizer(args)
-        face_enabled = face_recognizer is not None
     writer = None
     failures = 0
     fps_value, frame_count, fps_timer = 0.0, 0, time.time()
@@ -384,16 +246,12 @@ def run(args):
                 frame_count, fps_timer = 0, time.time()
 
             display = frame.copy()
-            if face_enabled:
-                face_results = face_recognizer.recognize(frame)
-                draw_faces(display, face_results)
             if show_info:
                 draw_overlay(display, [
                     f"{frame.shape[1]}x{frame.shape[0]}  {fps_value:.1f} fps",
-                    f"Zoom {zoom:.1f}x  CLAHE {'on' if enhance else 'off'}  "
-                    f"Faces {'on (' + str(len(face_results)) + ')' if face_enabled else 'off'}",
+                    f"Zoom {zoom:.1f}x  CLAHE {'on' if enhance else 'off'}",
                     "s:snap r:rec c:contrast h/v:flip o:rotate +/-:zoom",
-                    "f:faces e:enroll i:info q:quit",
+                    "n:next camera i:info q:quit",
                 ], writer is not None)
             cv2.imshow(window, display)
 
@@ -454,24 +312,7 @@ def run(args):
                     break
                 args.index = next_index
                 failures = 0
-                face_results = []
                 report_opened(cap, args.index, names)
-            elif key == ord("f"):
-                if face_recognizer is None:
-                    face_recognizer = load_face_recognizer(args)
-                face_enabled = face_recognizer is not None and not face_enabled
-                face_results = []
-            elif key == ord("e"):
-                if face_recognizer is None:
-                    face_recognizer = load_face_recognizer(args)
-                if face_recognizer is not None:
-                    # The video pauses while the name is typed in the terminal.
-                    name = input("Name for the face in view (blank to cancel): ").strip()
-                    if name and face_recognizer.enroll(frame, name):
-                        print(f"Enrolled {name}.")
-                        face_enabled = True
-                    elif name:
-                        print("No face found in the current frame.")
     finally:
         if writer is not None:
             writer.release()
@@ -491,12 +332,6 @@ def main():
     parser.add_argument("--fps", type=int, default=30, help="requested frame rate")
     parser.add_argument("--output", default="captures", help="folder for snapshots and videos")
     parser.add_argument("--list", action="store_true", help="list available cameras and exit")
-    parser.add_argument("--recognize", action="store_true",
-                        help="start with face recognition turned on")
-    parser.add_argument("--faces", default="faces",
-                        help="folder of known faces, one sub-folder per person")
-    parser.add_argument("--models", default="models",
-                        help="folder for the face detection/recognition model files")
     args = parser.parse_args()
 
     if args.list:
