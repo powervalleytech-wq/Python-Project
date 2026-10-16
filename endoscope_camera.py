@@ -5,7 +5,12 @@ them like any other camera. Run with --list to find the right index first.
 
 Usage:
     python endoscope_camera.py --list
+    python endoscope_camera.py                 # auto-picks the external camera
     python endoscope_camera.py --index 1 --width 1280 --height 720
+    python endoscope_camera.py --name endoscope
+
+With no --index or --name, the script skips cameras that look built-in (laptop
+webcams) and opens the first external one. Press n to switch cameras.
 
 Keys in the viewer window:
     q / Esc  quit
@@ -17,6 +22,7 @@ Keys in the viewer window:
     + / -    digital zoom in / out
     i        toggle on-screen info overlay
     f        toggle face recognition
+    n        switch to the next camera
     e        enroll the largest face in view (asks for a name in the terminal)
 
 Face recognition uses OpenCV's YuNet detector and SFace recognizer. The two
@@ -49,6 +55,9 @@ MODEL_URLS = {
 # Cosine similarity above which two SFace embeddings are the same person.
 MATCH_THRESHOLD = 0.363
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp")
+# Name fragments of laptop/built-in webcams, skipped when auto-picking a camera.
+BUILT_IN_CAMERA_HINTS = ("integrated", "built-in", "builtin", "internal", "facetime",
+                         "truevision", "user facing", "front", "ir camera")
 
 
 def default_backend():
@@ -76,6 +85,56 @@ def list_cameras(max_index=10, backend=None):
                 found.append((index, w, h))
         cap.release()
     return found
+
+
+def camera_names():
+    """Return {index: device name} where the OS lets us look names up."""
+    names = {}
+    system = platform.system()
+    if system == "Windows":
+        # pygrabber lists DirectShow devices in the same order OpenCV numbers them.
+        try:
+            from pygrabber.dshow_graph import FilterGraph
+            names = dict(enumerate(FilterGraph().get_input_devices()))
+        except Exception:
+            pass
+    elif system == "Linux":
+        for index in range(10):
+            try:
+                with open(f"/sys/class/video4linux/video{index}/name") as f:
+                    names[index] = f.read().strip()
+            except OSError:
+                pass
+    return names
+
+
+def looks_built_in(name):
+    return any(hint in name.lower() for hint in BUILT_IN_CAMERA_HINTS)
+
+
+def pick_camera(cameras, names, wanted_name=None):
+    """Choose a camera index from the working cameras found by list_cameras()."""
+    indices = [index for index, _, _ in cameras]
+    if not indices:
+        return None
+    if wanted_name:
+        for index in indices:
+            if wanted_name.lower() in names.get(index, "").lower():
+                return index
+        print(f"No camera named like '{wanted_name}' found.")
+        return None
+    external = [i for i in indices if i in names and not looks_built_in(names[i])]
+    if external:
+        return external[0]
+    # Without usable names, assume index 0 is the built-in webcam (true on most
+    # laptops) and prefer any other camera.
+    others = [i for i in indices if i != 0]
+    return others[0] if others else indices[0]
+
+
+def describe_camera(index, names):
+    name = names.get(index)
+    return f"camera {index} ({name})" if name else f"camera {index}"
 
 
 def open_camera(index, width, height, fps, backend=None):
@@ -242,17 +301,31 @@ def load_face_recognizer(args):
         return None
 
 
+def report_opened(cap, index, names):
+    actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    print(f"Opened {describe_camera(index, names)} at {actual_w}x{actual_h}.")
+
+
 def run(args):
     os.makedirs(args.output, exist_ok=True)
+
+    names = camera_names()
+    cameras = []
+    if args.index is None:
+        print("Looking for cameras ...")
+        cameras = list_cameras()
+        args.index = pick_camera(cameras, names, args.name)
+        if args.index is None:
+            print("No usable camera found. Check the USB connection or use --index.")
+            return 1
 
     cap = open_camera(args.index, args.width, args.height, args.fps)
     if cap is None:
         print(f"Could not open camera {args.index}. Try --list to find the endoscope.")
         return 1
-
-    actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    print(f"Camera {args.index} opened at {actual_w}x{actual_h}. Press 'q' to quit.")
+    report_opened(cap, args.index, names)
+    print("Press 'n' to switch cameras, 'q' to quit.")
 
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     window = "Endoscope"
@@ -361,6 +434,28 @@ def run(args):
                 zoom = max(zoom - 0.25, 1.0)
             elif key == ord("i"):
                 show_info = not show_info
+            elif key == ord("n"):
+                if not cameras:
+                    cameras = list_cameras()
+                indices = [index for index, _, _ in cameras]
+                if len(indices) < 2:
+                    print("No other camera found.")
+                    continue
+                if writer is not None:
+                    writer.release()
+                    writer = None
+                    print("Recording stopped (camera switched).")
+                position = indices.index(args.index) if args.index in indices else -1
+                next_index = indices[(position + 1) % len(indices)]
+                cap.release()
+                cap = open_camera(next_index, args.width, args.height, args.fps)
+                if cap is None:
+                    print(f"Could not open camera {next_index}.")
+                    break
+                args.index = next_index
+                failures = 0
+                face_results = []
+                report_opened(cap, args.index, names)
             elif key == ord("f"):
                 if face_recognizer is None:
                     face_recognizer = load_face_recognizer(args)
@@ -387,8 +482,10 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description="View a USB endoscopic camera with OpenCV.")
-    parser.add_argument("--index", type=int, default=0,
-                        help="camera index (0 is usually the built-in webcam; try 1 for the endoscope)")
+    parser.add_argument("--index", type=int, default=None,
+                        help="camera index (default: pick the first external camera)")
+    parser.add_argument("--name", default=None,
+                        help="open the camera whose device name contains this text")
     parser.add_argument("--width", type=int, default=1280, help="requested frame width")
     parser.add_argument("--height", type=int, default=720, help="requested frame height")
     parser.add_argument("--fps", type=int, default=30, help="requested frame rate")
@@ -407,8 +504,14 @@ def main():
         if not cameras:
             print("No cameras found. Check the USB connection.")
             return 1
+        names = camera_names()
+        auto = pick_camera(cameras, names)
         for index, w, h in cameras:
-            print(f"Camera {index}: {w}x{h}")
+            note = "  <- opened by default" if index == auto else ""
+            label = describe_camera(index, names)
+            print(f"{label[0].upper()}{label[1:]}: {w}x{h}{note}")
+        if platform.system() == "Windows" and not names:
+            print("Tip: pip install pygrabber to show camera names.")
         return 0
 
     return run(args)
