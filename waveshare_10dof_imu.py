@@ -1,0 +1,297 @@
+"""
+Waveshare 10-DOF ROS IMU (A) reader for the LattePanda 3 Delta.
+
+Product: https://www.waveshare.com/10-dof-ros-imu-a.htm
+Wiki:    https://www.waveshare.com/wiki/10_DOF_ROS_IMU_(A)
+
+Wiring (LattePanda 3 Delta)
+---------------------------
+Plug the IMU's USB-C port into one of the LattePanda's USB-A ports with a
+USB-C <-> USB-A data cable. The board's on-board USB-to-UART bridge shows up as:
+    Windows : COMx            (see Device Manager -> Ports (COM & LPT))
+    Linux   : /dev/ttyUSB0 or /dev/ttyACM0
+On Linux add your user to the "dialout" group once so you can open the port
+without sudo:  sudo usermod -aG dialout $USER   (then log out and back in)
+
+Install:  pip install pyserial
+
+Usage:
+    python waveshare_10dof_imu.py                     # auto-detect port, 50 Hz
+    python waveshare_10dof_imu.py --port COM5 --rate 100
+    python waveshare_10dof_imu.py --port /dev/ttyUSB0 --csv imu_log.csv
+    python waveshare_10dof_imu.py --selftest          # check parser, no hardware
+
+Serial protocol (115200 8N1), from Waveshare's IMU serial library:
+    [0x49] [address] [length] [data body ...] [checksum] [0x4D]
+    checksum = (address + length + sum(data body)) & 0xFF
+    Commands sent to the module start with a preamble (wakes a sleeping module)
+    and use address 0xFF (broadcast). Data body byte 0 is the command ID.
+"""
+
+import argparse
+import csv
+import math
+import struct
+import sys
+import time
+from dataclasses import dataclass, field
+
+import serial
+import serial.tools.list_ports
+
+BAUDRATE = 115200
+PKT_BEGIN = 0x49
+PKT_END = 0x4D
+BROADCAST_ADDR = 0xFF
+MAX_RX_BODY = 73
+PREAMBLE = bytes(47) + b"\xff\x00\xff"
+
+# Scale factors for the raw values in a 0x11 report
+SCALE_ACCEL = 9.8 * 16 / 32768        # m/s^2, range +-16 g
+SCALE_GYRO = 2000 / 32768             # deg/s, range +-2000
+SCALE_MAG = 4950 / 32768              # uT
+SCALE_TEMP = 0.01                     # degC
+SCALE_PRESSURE = 2000 / 8388608       # hPa
+SCALE_HEIGHT = 9000 / 8388608         # m
+SCALE_QUAT = 1 / 32768
+SCALE_ANGLE = 180 / 32768             # deg
+
+# Subscription tag bits: which fields are included in a 0x11 report
+TAG_ACCEL = 0x0001          # acceleration without gravity
+TAG_ACCEL_GRAVITY = 0x0002  # acceleration with gravity
+TAG_GYRO = 0x0004
+TAG_MAG = 0x0008
+TAG_TEMP_PRESS_ALT = 0x0010
+TAG_QUATERNION = 0x0020
+TAG_EULER = 0x0040
+TAG_ALL = 0x007F
+
+
+@dataclass
+class ImuReading:
+    timestamp_ms: int = 0
+    accel: tuple = None          # (x, y, z) m/s^2, gravity removed
+    accel_gravity: tuple = None  # (x, y, z) m/s^2, includes gravity
+    gyro: tuple = None           # (x, y, z) deg/s
+    mag: tuple = None            # (x, y, z) uT
+    temperature: float = None    # degC
+    pressure: float = None       # hPa
+    altitude: float = None       # m
+    quaternion: tuple = None     # (w, x, y, z)
+    euler: tuple = None          # (roll, pitch, yaw) deg
+    host_time: float = field(default_factory=time.time)
+
+
+def build_packet(body: bytes, address: int = BROADCAST_ADDR) -> bytes:
+    """Wrap a command body in the module's frame format."""
+    checksum = (address + len(body) + sum(body)) & 0xFF
+    return PREAMBLE + bytes([PKT_BEGIN, address, len(body)]) + body + bytes([checksum, PKT_END])
+
+
+class PacketParser:
+    """Byte-stream state machine that yields complete data bodies."""
+
+    def __init__(self):
+        self._buf = bytearray()
+
+    def feed(self, data: bytes):
+        self._buf.extend(data)
+        bodies = []
+        while True:
+            start = self._buf.find(PKT_BEGIN)
+            if start < 0:
+                self._buf.clear()
+                break
+            del self._buf[:start]
+            if len(self._buf) < 3:
+                break
+            address, length = self._buf[1], self._buf[2]
+            if address == BROADCAST_ADDR or length == 0 or length > MAX_RX_BODY:
+                del self._buf[0]  # not a real start code, resync
+                continue
+            total = length + 5
+            if len(self._buf) < total:
+                break
+            body = bytes(self._buf[3:3 + length])
+            checksum, end = self._buf[3 + length], self._buf[4 + length]
+            if end == PKT_END and checksum == (address + length + sum(body)) & 0xFF:
+                bodies.append(body)
+                del self._buf[:total]
+            else:
+                del self._buf[0]
+        return bodies
+
+
+def _s24(b: bytes) -> int:
+    """Little-endian signed 24-bit integer."""
+    value = b[0] | (b[1] << 8) | (b[2] << 16)
+    return value - (1 << 24) if value & 0x800000 else value
+
+
+def parse_report(body: bytes) -> ImuReading:
+    """Decode a 0x11 (subscribed data) body into an ImuReading."""
+    tag, timestamp = struct.unpack_from("<HI", body, 1)
+    r = ImuReading(timestamp_ms=timestamp)
+    pos = 7
+
+    def vec(n, scale):
+        nonlocal pos
+        values = struct.unpack_from("<%dh" % n, body, pos)
+        pos += 2 * n
+        return tuple(v * scale for v in values)
+
+    if tag & TAG_ACCEL:
+        r.accel = vec(3, SCALE_ACCEL)
+    if tag & TAG_ACCEL_GRAVITY:
+        r.accel_gravity = vec(3, SCALE_ACCEL)
+    if tag & TAG_GYRO:
+        r.gyro = vec(3, SCALE_GYRO)
+    if tag & TAG_MAG:
+        r.mag = vec(3, SCALE_MAG)
+    if tag & TAG_TEMP_PRESS_ALT:
+        r.temperature = vec(1, SCALE_TEMP)[0]
+        r.pressure = _s24(body[pos:pos + 3]) * SCALE_PRESSURE
+        r.altitude = _s24(body[pos + 3:pos + 6]) * SCALE_HEIGHT
+        pos += 6
+    if tag & TAG_QUATERNION:
+        r.quaternion = vec(4, SCALE_QUAT)
+    if tag & TAG_EULER:
+        r.euler = vec(3, SCALE_ANGLE)
+    return r
+
+
+class Waveshare10DofImu:
+    def __init__(self, port: str, rate_hz: int = 50, use_compass: bool = False):
+        self.ser = serial.Serial(port, BAUDRATE, timeout=0.1)
+        self.parser = PacketParser()
+        self.rate_hz = max(0, min(250, rate_hz))
+        self.use_compass = use_compass
+
+    def send(self, body: bytes):
+        self.ser.write(build_packet(body))
+        self.ser.flush()
+        time.sleep(0.05)
+
+    def configure(self):
+        """Same start-up sequence as Waveshare's ROS driver."""
+        acc_still, still_to_zero, move_to_zero = 5, 255, 0
+        barometer_filter, gyro_filter, acc_filter, compass_filter = 2, 1, 3, 5
+        flags = ((barometer_filter & 3) << 1) | int(self.use_compass)
+        self.send(bytes([0x12, acc_still, still_to_zero, move_to_zero, flags,
+                         self.rate_hz, gyro_filter, acc_filter, compass_filter])
+                  + struct.pack("<H", TAG_ALL))  # 0x12 set parameters
+        self.send(b"\x03")  # wake up sensor
+        self.send(b"\x19")  # enable automatic reporting
+        self.send(b"\x05")  # zero the Z-axis (yaw) angle
+
+    def readings(self):
+        """Generator yielding ImuReading objects as they arrive."""
+        while True:
+            data = self.ser.read(self.ser.in_waiting or 1)
+            for body in self.parser.feed(data):
+                if body[0] == 0x11 and len(body) >= 7:
+                    yield parse_report(body)
+
+    def close(self):
+        try:
+            self.send(b"\x18")  # stop automatic reporting
+        finally:
+            self.ser.close()
+
+
+def find_port():
+    """Pick the most likely USB serial port for the IMU."""
+    ports = list(serial.tools.list_ports.comports())
+    for p in ports:
+        text = f"{p.description} {p.manufacturer} {p.hwid}".lower()
+        if any(k in text for k in ("ch34", "cp210", "usb serial", "usb-serial", "1a86", "10c4")):
+            return p.device
+    usb = [p.device for p in ports if "usb" in p.hwid.lower()]
+    if usb:
+        return usb[0]
+    raise SystemExit("No USB serial port found. Plug in the IMU or pass --port. "
+                     "Available: " + (", ".join(p.device for p in ports) or "none"))
+
+
+def fmt(v, digits=2):
+    return "  ".join(f"{x:8.{digits}f}" for x in v) if v else "-"
+
+
+def selftest():
+    """Round-trip a synthetic report through the parser, no hardware needed."""
+    body = bytes([0x11]) + struct.pack("<HI", TAG_ALL, 1234)
+    body += struct.pack("<3h", 0, 0, 0)
+    body += struct.pack("<3h", 0, 0, round(9.8 / SCALE_ACCEL))
+    body += struct.pack("<3h", round(10 / SCALE_GYRO), 0, 0)
+    body += struct.pack("<3h", 100, -100, 50)
+    body += struct.pack("<h", 2500)
+    body += round(1013.25 / SCALE_PRESSURE).to_bytes(3, "little", signed=True)
+    body += round(-12.5 / SCALE_HEIGHT).to_bytes(3, "little", signed=True)
+    body += struct.pack("<4h", 32767, 0, 0, 0)
+    body += struct.pack("<3h", round(45 / SCALE_ANGLE), 0, round(-90 / SCALE_ANGLE))
+    frame = build_packet(body, address=0x00)[len(PREAMBLE):]
+    parser = PacketParser()
+    bodies = parser.feed(b"\x00\x49\x13garbage" + frame[:10]) + parser.feed(frame[10:])
+    assert len(bodies) == 1, bodies
+    r = parse_report(bodies[0])
+    assert r.timestamp_ms == 1234
+    assert math.isclose(r.accel_gravity[2], 9.8, abs_tol=0.01)
+    assert math.isclose(r.gyro[0], 10, abs_tol=0.1)
+    assert math.isclose(r.temperature, 25.0)
+    assert math.isclose(r.pressure, 1013.25, abs_tol=0.01)
+    assert math.isclose(r.altitude, -12.5, abs_tol=0.01)
+    assert math.isclose(r.euler[0], 45, abs_tol=0.01) and math.isclose(r.euler[2], -90, abs_tol=0.01)
+    print("selftest passed")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Read the Waveshare 10-DOF ROS IMU (A)")
+    ap.add_argument("--port", help="serial port, e.g. COM5 or /dev/ttyUSB0 (default: auto-detect)")
+    ap.add_argument("--rate", type=int, default=50, help="report rate in Hz, 1-250 (default 50)")
+    ap.add_argument("--compass", action="store_true", help="fuse magnetometer into heading")
+    ap.add_argument("--csv", help="also log every reading to this CSV file")
+    ap.add_argument("--selftest", action="store_true", help="test the parser without hardware")
+    args = ap.parse_args()
+
+    if args.selftest:
+        selftest()
+        return
+
+    port = args.port or find_port()
+    print(f"Opening {port} at {BAUDRATE} baud ...")
+    imu = Waveshare10DofImu(port, args.rate, args.compass)
+    imu.configure()
+
+    writer = None
+    log = open(args.csv, "w", newline="") if args.csv else None
+    if log:
+        writer = csv.writer(log)
+        writer.writerow(["host_time", "imu_ms", "ax", "ay", "az", "gx", "gy", "gz",
+                         "mx", "my", "mz", "temp_c", "pressure_hpa", "altitude_m",
+                         "qw", "qx", "qy", "qz", "roll", "pitch", "yaw"])
+
+    last_print = 0.0
+    try:
+        for r in imu.readings():
+            if writer:
+                writer.writerow([f"{r.host_time:.3f}", r.timestamp_ms,
+                                 *(r.accel_gravity or [""] * 3), *(r.gyro or [""] * 3),
+                                 *(r.mag or [""] * 3), r.temperature, r.pressure, r.altitude,
+                                 *(r.quaternion or [""] * 4), *(r.euler or [""] * 3)])
+            if r.host_time - last_print >= 0.1:  # refresh the console at 10 Hz
+                last_print = r.host_time
+                print(f"t={r.timestamp_ms:>9} ms | "
+                      f"Acc[m/s2] {fmt(r.accel_gravity)} | Gyro[deg/s] {fmt(r.gyro)} | "
+                      f"Mag[uT] {fmt(r.mag, 1)} | "
+                      f"RPY[deg] {fmt(r.euler)} | "
+                      f"T/P/Alt {fmt((r.temperature, r.pressure, r.altitude)) if r.pressure is not None else '-'}")
+    except KeyboardInterrupt:
+        print("\nStopping.")
+    finally:
+        imu.close()
+        if log:
+            log.close()
+
+
+if __name__ == "__main__":
+    main()
