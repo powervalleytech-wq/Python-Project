@@ -4,28 +4,38 @@ Waveshare 10-DOF ROS IMU (A) reader for the LattePanda 3 Delta.
 Product: https://www.waveshare.com/10-dof-ros-imu-a.htm
 Wiki:    https://www.waveshare.com/wiki/10_DOF_ROS_IMU_(A)
 
-Wiring (LattePanda 3 Delta)
----------------------------
-The IMU has a 4-pin UART header (VCC 3.3-5 V, GND, TX, RX), no USB port.
-Cross the data lines: IMU TX -> RX, IMU RX -> TX, GND -> GND, VCC -> 5 V/3.3 V.
+Wiring: 4-pin UART, straight to the LattePanda 3 Delta (no USB)
+---------------------------------------------------------------
+     IMU 4-pin header              LattePanda 3 Delta UART header
+     VCC (3.3-5 V) ------------------ 5 V (or 3.3 V)
+     GND --------------------------- GND
+     TX  -------------------------->  RX
+     RX  <--------------------------  TX
+     115200 baud, 8 data bits, no parity, 1 stop bit
 
-Option A (simplest): through a USB-to-UART adapter (CP2102 / FT232 / CH340,
-sold separately) plugged into a LattePanda USB-A port. It shows up as:
-    Windows : COMx            (see Device Manager -> Ports (COM & LPT))
-    Linux   : /dev/ttyUSB0 or /dev/ttyACM0
+Before powering on:
+  * Confirm the TX/RX/GND pin positions on the LattePanda's silkscreen and
+    official pinout, not only the website diagram.
+  * Measure the idle TX pin of each board (it sits at its logic level). If one
+    is 3.3 V and the other 5 V, put a logic-level shifter between them.
+  * Do not use the Arduino D0/D1 pins: they belong to the ATmega32U4, not to
+    Windows/Linux.
 
-Option B (no USB): straight to the LattePanda 3 Delta's UART header pins.
-Check the TX/RX logic voltage of both boards before wiring, and pass that
-port with --port (auto-detect only looks for USB adapters).
+The header appears to the operating system as a built-in serial port:
+    Windows : COM1, COM2, ...   (Device Manager -> Ports (COM & LPT))
+    Linux   : /dev/ttyS0, /dev/ttyS4, ...   (ls /dev/ttyS*)
+Auto-detect probes every serial port for IMU packets, so --port is optional.
 On Linux add your user to the "dialout" group once so you can open the port
 without sudo:  sudo usermod -aG dialout $USER   (then log out and back in)
+A USB-to-UART adapter (CP2102 / FT232 / CH340) wired the same way also works.
 
 Install:  pip install pyserial
 
 Usage:
-    python waveshare_10dof_imu.py                     # auto-detect port, 50 Hz
-    python waveshare_10dof_imu.py --port COM5 --rate 100
-    python waveshare_10dof_imu.py --port /dev/ttyUSB0 --csv imu_log.csv
+    python waveshare_10dof_imu.py                     # probe for the IMU, 50 Hz
+    python waveshare_10dof_imu.py --list              # show serial ports and exit
+    python waveshare_10dof_imu.py --port COM1 --rate 100
+    python waveshare_10dof_imu.py --port /dev/ttyS4 --csv imu_log.csv
     python waveshare_10dof_imu.py --selftest          # check parser, no hardware
 
 Serial protocol (115200 8N1), from Waveshare's IMU serial library:
@@ -191,13 +201,20 @@ class Waveshare10DofImu:
         self.send(b"\x19")  # enable automatic reporting
         self.send(b"\x05")  # zero the Z-axis (yaw) angle
 
-    def readings(self):
-        """Generator yielding ImuReading objects as they arrive."""
+    def readings(self, no_data_timeout: float = 3.0):
+        """Generator yielding ImuReading objects as they arrive.
+
+        Raises TimeoutError if no valid packet arrives for no_data_timeout seconds.
+        """
+        last_packet = time.monotonic()
         while True:
             data = self.ser.read(self.ser.in_waiting or 1)
             for body in self.parser.feed(data):
+                last_packet = time.monotonic()
                 if body[0] == 0x11 and len(body) >= 7:
                     yield parse_report(body)
+            if time.monotonic() - last_packet > no_data_timeout:
+                raise TimeoutError(f"no data from the IMU for {no_data_timeout:.0f} s")
 
     def close(self):
         try:
@@ -206,18 +223,50 @@ class Waveshare10DofImu:
             self.ser.close()
 
 
+WIRING_CHECKLIST = """\
+Check the 4-pin UART wiring:
+  * IMU TX -> LattePanda RX and IMU RX -> LattePanda TX (swap them if unsure)
+  * IMU GND -> LattePanda GND (a common ground is required)
+  * IMU VCC -> 5 V or 3.3 V, and the IMU's LED is on
+  * both boards use the same TX/RX logic voltage, or a level shifter is fitted
+  * the right port: run with --list, then pass --port"""
+
+
+def list_ports():
+    for p in serial.tools.list_ports.comports():
+        print(f"{p.device:<16} {p.description}  [{p.hwid}]")
+
+
+def probe_port(device: str, wait: float = 1.5) -> bool:
+    """True if a valid IMU packet arrives on this port within `wait` seconds."""
+    try:
+        with serial.Serial(device, BAUDRATE, timeout=0.1) as ser:
+            ser.reset_input_buffer()
+            ser.write(build_packet(b"\x10"))  # ask for device status (read-only)
+            parser = PacketParser()
+            deadline = time.monotonic() + wait
+            while time.monotonic() < deadline:
+                if parser.feed(ser.read(ser.in_waiting or 1)):
+                    return True
+    except (serial.SerialException, OSError):
+        pass
+    return False
+
+
 def find_port():
-    """Pick the most likely USB serial port for the IMU."""
+    """Probe every serial port and return the one the IMU answers on.
+
+    USB adapters are tried first, then the board's built-in UARTs (COMx, /dev/ttyS*).
+    """
     ports = list(serial.tools.list_ports.comports())
+    ports.sort(key=lambda p: "usb" not in p.hwid.lower())
     for p in ports:
-        text = f"{p.description} {p.manufacturer} {p.hwid}".lower()
-        if any(k in text for k in ("ch34", "cp210", "usb serial", "usb-serial", "1a86", "10c4")):
+        print(f"Probing {p.device} ({p.description}) ...")
+        if probe_port(p.device):
             return p.device
-    usb = [p.device for p in ports if "usb" in p.hwid.lower()]
-    if usb:
-        return usb[0]
-    raise SystemExit("No USB serial port found. Plug in the IMU or pass --port. "
-                     "Available: " + (", ".join(p.device for p in ports) or "none"))
+    raise SystemExit("The IMU did not answer on any serial port ("
+                     + (", ".join(p.device for p in ports) or "none found") + ").\n"
+                     + WIRING_CHECKLIST)
 
 
 def fmt(v, digits=2):
@@ -253,7 +302,8 @@ def selftest():
 
 def main():
     ap = argparse.ArgumentParser(description="Read the Waveshare 10-DOF ROS IMU (A)")
-    ap.add_argument("--port", help="serial port, e.g. COM5 or /dev/ttyUSB0 (default: auto-detect)")
+    ap.add_argument("--port", help="serial port, e.g. COM1 or /dev/ttyS4 (default: probe all ports)")
+    ap.add_argument("--list", action="store_true", help="list serial ports and exit")
     ap.add_argument("--rate", type=int, default=50, help="report rate in Hz, 1-250 (default 50)")
     ap.add_argument("--compass", action="store_true", help="fuse magnetometer into heading")
     ap.add_argument("--csv", help="also log every reading to this CSV file")
@@ -262,6 +312,9 @@ def main():
 
     if args.selftest:
         selftest()
+        return
+    if args.list:
+        list_ports()
         return
 
     port = args.port or find_port()
@@ -294,6 +347,8 @@ def main():
                       f"T/P/Alt {fmt((r.temperature, r.pressure, r.altitude)) if r.pressure is not None else '-'}")
     except KeyboardInterrupt:
         print("\nStopping.")
+    except TimeoutError as e:
+        print(f"\n{port}: {e}.\n{WIRING_CHECKLIST}", file=sys.stderr)
     finally:
         imu.close()
         if log:
