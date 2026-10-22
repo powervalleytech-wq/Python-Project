@@ -6,10 +6,17 @@ Wiki:    https://www.waveshare.com/wiki/10_DOF_ROS_IMU_(A)
 
 Wiring (LattePanda 3 Delta)
 ---------------------------
-Plug the IMU's USB-C port into one of the LattePanda's USB-A ports with a
-USB-C <-> USB-A data cable. The board's on-board USB-to-UART bridge shows up as:
+The IMU has a 4-pin UART header (VCC 3.3-5 V, GND, TX, RX), no USB port.
+Cross the data lines: IMU TX -> RX, IMU RX -> TX, GND -> GND, VCC -> 5 V/3.3 V.
+
+Option A (simplest): through a USB-to-UART adapter (CP2102 / FT232 / CH340,
+sold separately) plugged into a LattePanda USB-A port. It shows up as:
     Windows : COMx            (see Device Manager -> Ports (COM & LPT))
     Linux   : /dev/ttyUSB0 or /dev/ttyACM0
+
+Option B (no USB): straight to the LattePanda 3 Delta's UART header pins.
+Check the TX/RX logic voltage of both boards before wiring, and pass that
+port with --port (auto-detect only looks for USB adapters).
 On Linux add your user to the "dialout" group once so you can open the port
 without sudo:  sudo usermod -aG dialout $USER   (then log out and back in)
 
