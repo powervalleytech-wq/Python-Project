@@ -34,6 +34,7 @@ Install:  pip install pyserial
 Usage:
     python waveshare_10dof_imu.py                     # probe for the IMU, 50 Hz
     python waveshare_10dof_imu.py --list              # show serial ports and exit
+    python waveshare_10dof_imu.py --port COM1 --diagnose   # raw bytes, to debug wiring
     python waveshare_10dof_imu.py --port COM1 --rate 100
     python waveshare_10dof_imu.py --port /dev/ttyS4 --csv imu_log.csv
     python waveshare_10dof_imu.py --selftest          # check parser, no hardware
@@ -178,8 +179,9 @@ def parse_report(body: bytes) -> ImuReading:
 
 
 class Waveshare10DofImu:
-    def __init__(self, port: str, rate_hz: int = 50, use_compass: bool = False):
-        self.ser = serial.Serial(port, BAUDRATE, timeout=0.1)
+    def __init__(self, port: str, rate_hz: int = 50, use_compass: bool = False,
+                 baudrate: int = BAUDRATE):
+        self.ser = serial.Serial(port, baudrate, timeout=0.1)
         self.parser = PacketParser()
         self.rate_hz = max(0, min(250, rate_hz))
         self.use_compass = use_compass
@@ -253,6 +255,36 @@ def probe_port(device: str, wait: float = 1.5) -> bool:
     return False
 
 
+def diagnose(device: str, baudrate: int = BAUDRATE, seconds: float = 5.0):
+    """Wake the IMU, ask for its status and hex-dump whatever comes back."""
+    print(f"Listening on {device} at {baudrate} baud for {seconds:.0f} s ...")
+    with serial.Serial(device, baudrate, timeout=0.1) as ser:
+        ser.reset_input_buffer()
+        for body in (b"\x03", b"\x10", b"\x19"):  # wake, status, auto-report on
+            ser.write(build_packet(body))
+            time.sleep(0.05)
+        parser = PacketParser()
+        total, packets = 0, 0
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            data = ser.read(ser.in_waiting or 1)
+            if data:
+                total += len(data)
+                packets += len(parser.feed(data))
+                if total <= 512:
+                    print(data.hex(" "))
+        ser.write(build_packet(b"\x18"))  # auto-report off again
+    print(f"\nReceived {total} bytes, {packets} valid IMU packets.")
+    if packets:
+        print(f"The IMU works on {device}. Run:  python waveshare_10dof_imu.py --port {device}")
+    elif total:
+        print("Bytes arrive but none form a valid packet: the baud rate or logic voltage is\n"
+              "wrong, or the line is noisy. Try --baud 9600 / 57600 / 230400 / 460800, and\n"
+              "check both boards use the same TX/RX voltage.")
+    else:
+        print("Nothing arrived on this port.\n" + WIRING_CHECKLIST)
+
+
 def find_port():
     """Probe every serial port and return the one the IMU answers on.
 
@@ -304,6 +336,9 @@ def main():
     ap = argparse.ArgumentParser(description="Read the Waveshare 10-DOF ROS IMU (A)")
     ap.add_argument("--port", help="serial port, e.g. COM1 or /dev/ttyS4 (default: probe all ports)")
     ap.add_argument("--list", action="store_true", help="list serial ports and exit")
+    ap.add_argument("--diagnose", action="store_true",
+                    help="hex-dump raw bytes from --port to debug wiring")
+    ap.add_argument("--baud", type=int, default=BAUDRATE, help=f"baud rate (default {BAUDRATE})")
     ap.add_argument("--rate", type=int, default=50, help="report rate in Hz, 1-250 (default 50)")
     ap.add_argument("--compass", action="store_true", help="fuse magnetometer into heading")
     ap.add_argument("--csv", help="also log every reading to this CSV file")
@@ -317,9 +352,15 @@ def main():
         list_ports()
         return
 
+    if args.diagnose:
+        if not args.port:
+            ap.error("--diagnose needs --port, e.g. --port COM1")
+        diagnose(args.port, args.baud)
+        return
+
     port = args.port or find_port()
-    print(f"Opening {port} at {BAUDRATE} baud ...")
-    imu = Waveshare10DofImu(port, args.rate, args.compass)
+    print(f"Opening {port} at {args.baud} baud ...")
+    imu = Waveshare10DofImu(port, args.rate, args.compass, args.baud)
     imu.configure()
 
     writer = None
