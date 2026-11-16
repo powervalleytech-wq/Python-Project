@@ -4,39 +4,44 @@ Waveshare 10-DOF ROS IMU (A) reader for the LattePanda 3 Delta.
 Product: https://www.waveshare.com/10-dof-ros-imu-a.htm
 Wiki:    https://www.waveshare.com/wiki/10_DOF_ROS_IMU_(A)
 
-Wiring: 4-pin UART, straight to the LattePanda 3 Delta (no USB)
----------------------------------------------------------------
-     IMU 4-pin header              LattePanda 3 Delta UART header
-     VCC (3.3-5 V) ------------------ 5 V (or 3.3 V)
-     GND --------------------------- GND
-     TX  -------------------------->  RX
-     RX  <--------------------------  TX
-     115200 baud, 8 data bits, no parity, 1 stop bit
+IMU cable (Waveshare wiki): red = VCC (3.3-5 V), black = GND,
+blue = TXD (the IMU's output), yellow = RXD (the IMU's input).
+UART: 115200 baud, 8 data bits, no parity, 1 stop bit. Waveshare does not state
+the logic level; treat the IMU's pins as 3.3 V and never drive them with more.
 
-Before powering on:
-  * Confirm the TX/RX/GND pin positions on the LattePanda's silkscreen and
-    official pinout, not only the website diagram.
-  * Measure the idle TX pin of each board (it sits at its logic level). If one
-    is 3.3 V and the other 5 V, put a logic-level shifter between them.
-  * Do not use the Arduino D0/D1 pins: they belong to the ATmega32U4, not to
-    Windows/Linux.
+WARNING: do NOT wire the IMU to the LattePanda 3 Delta's 4-pin "RS232" header
+(COM1). It uses RS-232 voltages (about 9 V measured on its TX pin), which can
+damage the IMU and which the IMU cannot read.
 
-The header appears to the operating system as a built-in serial port:
-    Windows : COM1, COM2, ...   (Device Manager -> Ports (COM & LPT))
-    Linux   : /dev/ttyS0, /dev/ttyS4, ...   (ls /dev/ttyS*)
+Wiring option A: USB-to-UART adapter (CP2102 / CH340 / FT232, set to 3.3 V)
+    IMU blue   (TXD) -> adapter RX
+    IMU yellow (RXD) <- adapter TX
+    IMU black  (GND) -- adapter GND
+    IMU red    (VCC) -- adapter 3.3 V or 5 V
+    Shows up as COMx (Windows) or /dev/ttyUSB0 (Linux).
+
+Wiring option B: the LattePanda's onboard Arduino (ATmega32U4, "LattePanda
+Leonardo") as a bridge. Upload imu_bridge/imu_bridge.ino to it first.
+    IMU blue   (TXD) -> RXD1 (D0)
+    IMU yellow (RXD) <- TXD1 (D1) through a divider: TXD1 -[1k]- yellow -[2k]- GND
+                        (TXD1 is 5 V; the divider brings it down to ~3.3 V)
+    IMU black  (GND) -- GND
+    IMU red    (VCC) -- 5 V
+    Read it on the Leonardo's own port, e.g. COM3. The IMU-side baud rate is
+    set in the sketch, so --baud has no effect through the bridge.
+
 Auto-detect probes every serial port for IMU packets, so --port is optional.
 On Linux add your user to the "dialout" group once so you can open the port
 without sudo:  sudo usermod -aG dialout $USER   (then log out and back in)
-A USB-to-UART adapter (CP2102 / FT232 / CH340) wired the same way also works.
 
 Install:  pip install pyserial
 
 Usage:
     python waveshare_10dof_imu.py                     # probe for the IMU, 50 Hz
     python waveshare_10dof_imu.py --list              # show serial ports and exit
-    python waveshare_10dof_imu.py --port COM1 --diagnose   # raw bytes, to debug wiring
-    python waveshare_10dof_imu.py --port COM1 --rate 100
-    python waveshare_10dof_imu.py --port /dev/ttyS4 --csv imu_log.csv
+    python waveshare_10dof_imu.py --port COM3 --diagnose   # raw bytes, to debug wiring
+    python waveshare_10dof_imu.py --port COM3 --rate 100
+    python waveshare_10dof_imu.py --port /dev/ttyUSB0 --csv imu_log.csv
     python waveshare_10dof_imu.py --selftest          # check parser, no hardware
 
 Serial protocol (115200 8N1), from Waveshare's IMU serial library:
@@ -227,10 +232,10 @@ class Waveshare10DofImu:
 
 WIRING_CHECKLIST = """\
 Check the 4-pin UART wiring:
-  * IMU TX -> LattePanda RX and IMU RX -> LattePanda TX (swap them if unsure)
-  * IMU GND -> LattePanda GND (a common ground is required)
-  * IMU VCC -> 5 V or 3.3 V, and the IMU's LED is on
-  * both boards use the same TX/RX logic voltage, or a level shifter is fitted
+  * IMU blue (TXD) -> RX, IMU yellow (RXD) <- TX (3.3 V level)
+  * IMU black (GND) -> the same GND as the receiver (a common ground is required)
+  * IMU red (VCC) -> 5 V or 3.3 V, and the IMU's LED is on
+  * not the LattePanda's RS232 header (COM1): its RS-232 voltages do not work
   * the right port: run with --list, then pass --port"""
 
 
@@ -265,22 +270,30 @@ def diagnose(device: str, baudrate: int = BAUDRATE, seconds: float = 5.0):
             time.sleep(0.05)
         parser = PacketParser()
         total, packets = 0, 0
+        received = bytearray()
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             data = ser.read(ser.in_waiting or 1)
             if data:
                 total += len(data)
+                received += data
                 packets += len(parser.feed(data))
                 if total <= 512:
                     print(data.hex(" "))
         ser.write(build_packet(b"\x18"))  # auto-report off again
     print(f"\nReceived {total} bytes, {packets} valid IMU packets.")
-    if packets:
+    if not packets and build_packet(b"\x03")[-8:] in received:
+        print("These are the commands this program sent, coming straight back: the\n"
+              "port's TX is wired to its own RX (loopback). The port works; connect the IMU.")
+    elif packets:
         print(f"The IMU works on {device}. Run:  python waveshare_10dof_imu.py --port {device}")
+    elif total and not received.strip(b"\x00"):
+        print("Only 00 bytes: the receive line is not driven by a UART (floating wire or\n"
+              "mains hum). Check the IMU's TXD (blue) reaches RX and that GND is shared.")
     elif total:
         print("Bytes arrive but none form a valid packet: the baud rate or logic voltage is\n"
-              "wrong, or the line is noisy. Try --baud 9600 / 57600 / 230400 / 460800, and\n"
-              "check both boards use the same TX/RX voltage.")
+              "wrong, or the line is noisy. Try --baud 9600 / 57600 / 230400 / 460800\n"
+              "(through the Arduino bridge, change Serial1.begin() in the sketch instead).")
     else:
         print("Nothing arrived on this port.\n" + WIRING_CHECKLIST)
 
