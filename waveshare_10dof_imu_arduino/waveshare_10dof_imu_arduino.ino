@@ -8,13 +8,14 @@
 // Arduino IDE: Tools -> Board -> Arduino Leonardo, Tools -> Port -> the Leonardo's
 // COM port (e.g. COM3). Upload, then open Tools -> Serial Monitor at 115200 baud.
 //
-// Wiring (IMU cable colours from the Waveshare wiki):
-//   IMU blue   (TXD) -> RXD1 (D0)
-//   IMU yellow (RXD) <- TXD1 (D1) through a divider: TXD1 -[1k]- yellow -[2k]- GND
+// Wiring (IMU cable colours; tested on hardware: yellow carries the IMU's data.
+// The wiki labels yellow "RXD" and blue "TXD": the pin each wire goes TO):
+//   IMU yellow (the IMU's output) -> RXD1 (D0)
+//   IMU blue   (the IMU's input)  <- TXD1 (D1) through a divider: TXD1 -[1k]- blue -[2k]- GND
 //                       (TXD1 outputs 5 V; the IMU's input expects ~3.3 V)
 //   IMU black  (GND) -- GND
 //   IMU red    (VCC) -- 5 V
-// Without the yellow wire the IMU still reports with its saved settings, but the
+// Without the blue wire the IMU still reports with its saved settings, but the
 // settings below (rate, fields, yaw zeroing) cannot reach it.
 // Never connect the IMU to the LattePanda's RS232 header (COM1): it uses RS-232 voltages.
 //
@@ -267,7 +268,7 @@ void loop() {
   }
 
   if (millis() - lastPacketMs > NO_DATA_TIMEOUT_MS) {
-    Serial.println(F("No valid packets from the IMU. Check: blue (TXD) -> RXD1, "
+    Serial.println(F("No valid packets from the IMU. Check: yellow (IMU output) -> RXD1, "
                      "black (GND) -> GND, red (VCC) -> 5 V, LED on. Re-sending settings..."));
     configureImu();
     lastPacketMs = millis();

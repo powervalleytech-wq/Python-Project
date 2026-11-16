@@ -4,9 +4,10 @@
 // Arduino IDE: Tools -> Board -> Arduino Leonardo, Tools -> Port -> the Leonardo's COM port.
 // Then read the IMU with:  python waveshare_10dof_imu.py --port COM3
 //
-// Wiring (IMU cable colours from the Waveshare wiki):
-//   IMU blue   (TXD) -> RXD1 (D0)
-//   IMU yellow (RXD) <- TXD1 (D1) through a divider: TXD1 -[1k]- yellow -[2k]- GND
+// Wiring (IMU cable colours; tested on hardware: yellow carries the IMU's data.
+// The wiki labels yellow "RXD" and blue "TXD": the pin each wire goes TO):
+//   IMU yellow (the IMU's output) -> RXD1 (D0)
+//   IMU blue   (the IMU's input)  <- TXD1 (D1) through a divider: TXD1 -[1k]- blue -[2k]- GND
 //                       (TXD1 outputs 5 V; the IMU's input expects ~3.3 V)
 //   IMU black  (GND) -- GND
 //   IMU red    (VCC) -- 5 V
