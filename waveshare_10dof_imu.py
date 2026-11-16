@@ -4,8 +4,9 @@ Waveshare 10-DOF ROS IMU (A) reader for the LattePanda 3 Delta.
 Product: https://www.waveshare.com/10-dof-ros-imu-a.htm
 Wiki:    https://www.waveshare.com/wiki/10_DOF_ROS_IMU_(A)
 
-IMU cable (Waveshare wiki): red = VCC (3.3-5 V), black = GND,
-blue = TXD (the IMU's output), yellow = RXD (the IMU's input).
+IMU cable: red = VCC (3.3-5 V), black = GND, yellow = the IMU's output (TX),
+blue = the IMU's input (RX). Tested on hardware: the wiki's labels (yellow "RXD",
+blue "TXD") name the pin each wire goes TO on the other board.
 UART: 115200 baud, 8 data bits, no parity, 1 stop bit. Waveshare does not state
 the logic level; treat the IMU's pins as 3.3 V and never drive them with more.
 
@@ -14,16 +15,16 @@ WARNING: do NOT wire the IMU to the LattePanda 3 Delta's 4-pin "RS232" header
 damage the IMU and which the IMU cannot read.
 
 Wiring option A: USB-to-UART adapter (CP2102 / CH340 / FT232, set to 3.3 V)
-    IMU blue   (TXD) -> adapter RX
-    IMU yellow (RXD) <- adapter TX
+    IMU yellow (IMU output) -> adapter RX
+    IMU blue   (IMU input)  <- adapter TX
     IMU black  (GND) -- adapter GND
     IMU red    (VCC) -- adapter 3.3 V or 5 V
     Shows up as COMx (Windows) or /dev/ttyUSB0 (Linux).
 
 Wiring option B: the LattePanda's onboard Arduino (ATmega32U4, "LattePanda
 Leonardo") as a bridge. Upload imu_bridge/imu_bridge.ino to it first.
-    IMU blue   (TXD) -> RXD1 (D0)
-    IMU yellow (RXD) <- TXD1 (D1) through a divider: TXD1 -[1k]- yellow -[2k]- GND
+    IMU yellow (IMU output) -> RXD1 (D0)
+    IMU blue   (IMU input)  <- TXD1 (D1) through a divider: TXD1 -[1k]- blue -[2k]- GND
                         (TXD1 is 5 V; the divider brings it down to ~3.3 V)
     IMU black  (GND) -- GND
     IMU red    (VCC) -- 5 V
@@ -232,7 +233,7 @@ class Waveshare10DofImu:
 
 WIRING_CHECKLIST = """\
 Check the 4-pin UART wiring:
-  * IMU blue (TXD) -> RX, IMU yellow (RXD) <- TX (3.3 V level)
+  * IMU yellow (its output) -> RX, IMU blue (its input) <- TX (3.3 V level)
   * IMU black (GND) -> the same GND as the receiver (a common ground is required)
   * IMU red (VCC) -> 5 V or 3.3 V, and the IMU's LED is on
   * not the LattePanda's RS232 header (COM1): its RS-232 voltages do not work
@@ -289,7 +290,7 @@ def diagnose(device: str, baudrate: int = BAUDRATE, seconds: float = 5.0):
         print(f"The IMU works on {device}. Run:  python waveshare_10dof_imu.py --port {device}")
     elif total and not received.strip(b"\x00"):
         print("Only 00 bytes: the receive line is not driven by a UART (floating wire or\n"
-              "mains hum). Check the IMU's TXD (blue) reaches RX and that GND is shared.")
+              "mains hum). Check the IMU's output (yellow) reaches RX and that GND is shared.")
     elif total:
         print("Bytes arrive but none form a valid packet: the baud rate or logic voltage is\n"
               "wrong, or the line is noisy. Try --baud 9600 / 57600 / 230400 / 460800\n"
