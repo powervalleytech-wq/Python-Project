@@ -106,12 +106,13 @@ def decode(registers: list) -> tuple:
 
 
 class Sensor:
-    def __init__(self, port: str, baud: int, address: int, timeout: float = 0.5,
+    def __init__(self, port: str, baud: int, address: int, timeout: float = 1.0,
                  verbose: bool = False):
         self.address = address
         self.timeout = timeout
         self.verbose = verbose
         self.last_reply = b""
+        self.late_bytes = b""
         self.ser = serial.Serial(port, baud, bytesize=8, parity="N", stopbits=1,
                                  timeout=0.05)
         # The Leonardo bridge needs a moment after the port opens.
@@ -123,7 +124,11 @@ class Sensor:
 
     def read_registers(self, start: int = REG_START, count: int = REG_COUNT) -> list:
         request = build_read_request(self.address, start, count)
-        self.ser.reset_input_buffer()
+        late = self.ser.read(self.ser.in_waiting or 0)  # reply that came after the last timeout
+        if late:
+            self.late_bytes += late
+            if self.verbose:
+                print(f"  late RX: {late.hex(' ')}")
         self.ser.write(request)
         self.ser.flush()
         if self.verbose:
@@ -195,13 +200,17 @@ def scan(port: str, addresses) -> bool:
     heard_anything = False
     for baud in SCAN_BAUDS:
         print(f"  {baud} baud ...")
-        sensor = Sensor(port, baud, DEFAULT_ADDRESS, timeout=0.2)
+        sensor = Sensor(port, baud, DEFAULT_ADDRESS, timeout=1.0)
         try:
             for addr in addresses:
                 sensor.address = addr
                 try:
                     temp, hum = sensor.read()
                 except ModbusError:
+                    if sensor.late_bytes:
+                        heard_anything = True
+                        print(f"    late bytes: {sensor.late_bytes.hex(' ')}")
+                        sensor.late_bytes = b""
                     if sensor.last_reply:
                         heard_anything = True
                         print(f"    address {addr}: got bytes but not a valid reply: "
