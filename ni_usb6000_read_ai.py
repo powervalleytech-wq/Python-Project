@@ -1,0 +1,197 @@
+"""
+Read all analog input (AI) channels of every NI USB-6000 connected to this PC.
+
+The USB-6000 has 8 single-ended (RSE) analog inputs, AI0..AI7, with a fixed
++/-10 V range and a 10 kS/s aggregate sample rate shared by all channels.
+
+Requirements
+------------
+1) NI-DAQmx driver (from ni.com) - the device must show up in NI MAX.
+2) Python package:  pip install nidaqmx
+
+Usage
+-----
+    python ni_usb6000_read_ai.py                 # list devices, read every AI once
+    python ni_usb6000_read_ai.py --continuous    # print readings until Ctrl+C
+    python ni_usb6000_read_ai.py --continuous --rate 500 --csv ai_log.csv
+    python ni_usb6000_read_ai.py --device Dev1   # only one specific device
+"""
+
+import argparse
+import csv
+import sys
+import time
+from datetime import datetime
+
+try:
+    import nidaqmx
+    from nidaqmx.constants import AcquisitionType, TerminalConfiguration
+    from nidaqmx.system import System
+except ImportError:
+    sys.exit("The 'nidaqmx' package is missing. Install it with:  pip install nidaqmx")
+
+PRODUCT_TYPE = "USB-6000"
+V_MIN, V_MAX = -10.0, 10.0  # the USB-6000's only input range
+
+
+def find_usb6000_devices(name=None):
+    """Return the NI USB-6000 devices known to NI-DAQmx (optionally only `name`)."""
+    try:
+        devices = list(System.local().devices)
+    except nidaqmx.errors.DaqNotFoundError:
+        sys.exit("NI-DAQmx driver not found. Install NI-DAQmx from ni.com.")
+
+    found = [d for d in devices if d.product_type == PRODUCT_TYPE]
+    if name:
+        found = [d for d in found if d.name.lower() == name.lower()]
+    return found
+
+
+def make_ai_task(device, rate=None, buffer_seconds=1.0):
+    """Create a task with every AI channel of `device`.
+
+    With `rate` (samples/s per channel) the task is hardware-timed and
+    continuous; without it the task does on-demand (software-timed) reads.
+    """
+    task = nidaqmx.Task(f"{device.name}_AI")
+    for chan in device.ai_physical_chans:
+        task.ai_channels.add_ai_voltage_chan(
+            chan.name,
+            terminal_config=TerminalConfiguration.RSE,  # USB-6000 is RSE only
+            min_val=V_MIN,
+            max_val=V_MAX,
+        )
+    if rate:
+        task.timing.cfg_samp_clk_timing(
+            rate,
+            sample_mode=AcquisitionType.CONTINUOUS,
+            samps_per_chan=max(int(rate * buffer_seconds), 2),
+        )
+    return task
+
+
+def describe(device):
+    chans = [c.name.split("/")[-1] for c in device.ai_physical_chans]
+    print(f"  {device.name}: {device.product_type}  S/N {device.serial_num:X}  "
+          f"AI: {', '.join(chans)}")
+
+
+def read_once(devices):
+    """Take one sample from every AI channel of every device and print it."""
+    for dev in devices:
+        with make_ai_task(dev) as task:
+            values = task.read()  # one value per channel
+            if not isinstance(values, list):
+                values = [values]
+        print(f"\n{dev.name} ({dev.product_type})")
+        for chan, v in zip(task_channel_names(dev), values):
+            print(f"  {chan:>4}: {v:+8.4f} V")
+
+
+def task_channel_names(device):
+    return [c.name.split("/")[-1] for c in device.ai_physical_chans]
+
+
+def read_continuous(devices, rate, print_every, csv_path):
+    """Hardware-timed acquisition on all devices until Ctrl+C.
+
+    Prints the mean of each channel every `print_every` seconds and, if
+    `csv_path` is given, logs every sample.
+    """
+    tasks = []
+    writer = None
+    csv_file = None
+    try:
+        for dev in devices:
+            max_rate = dev.ai_max_multi_chan_rate / len(dev.ai_physical_chans)
+            dev_rate = min(rate, max_rate)
+            if dev_rate < rate:
+                print(f"  {dev.name}: rate limited to {dev_rate:.0f} S/s per channel "
+                      f"(10 kS/s shared by {len(dev.ai_physical_chans)} channels)")
+            task = make_ai_task(dev, rate=dev_rate)
+            tasks.append((dev, task, dev_rate))
+
+        if csv_path:
+            csv_file = open(csv_path, "w", newline="")
+            writer = csv.writer(csv_file)
+            header = ["timestamp", "device", "sample_index"] + task_channel_names(devices[0])
+            writer.writerow(header)
+
+        for _, task, _ in tasks:
+            task.start()
+
+        print("\nAcquiring - press Ctrl+C to stop.\n")
+        sample_counts = {dev.name: 0 for dev, _, _ in tasks}
+        while True:
+            t0 = time.monotonic()
+            stamp = datetime.now().isoformat(timespec="milliseconds")
+            lines = []
+            for dev, task, dev_rate in tasks:
+                n = max(int(dev_rate * print_every), 1)
+                data = task.read(number_of_samples_per_channel=n, timeout=print_every + 5)
+                # data: list of channels, each a list of n samples
+                if data and not isinstance(data[0], list):
+                    data = [data]
+                names = task_channel_names(dev)
+                means = [sum(ch) / len(ch) for ch in data]
+                lines.append(f"{dev.name}: " + "  ".join(
+                    f"{nm}={m:+7.3f}V" for nm, m in zip(names, means)))
+
+                if writer:
+                    base = sample_counts[dev.name]
+                    for i, row in enumerate(zip(*data)):
+                        writer.writerow([stamp, dev.name, base + i] + [f"{v:.6f}" for v in row])
+                sample_counts[dev.name] += len(data[0])
+
+            print(f"[{stamp}] " + " | ".join(lines))
+            if csv_file:
+                csv_file.flush()
+            # hardware timing paces the loop; this only guards against busy-looping
+            elapsed = time.monotonic() - t0
+            if elapsed < 0.001:
+                time.sleep(print_every)
+    except KeyboardInterrupt:
+        print("\nStopped by user.")
+    finally:
+        for _, task, _ in tasks:
+            task.close()
+        if csv_file:
+            csv_file.close()
+            print(f"Data saved to {csv_path}")
+
+
+def main():
+    p = argparse.ArgumentParser(description="Read all AI channels of NI USB-6000 devices.")
+    p.add_argument("--device", help="Only use this device name (e.g. Dev1); default: all USB-6000s")
+    p.add_argument("--continuous", action="store_true", help="Acquire continuously until Ctrl+C")
+    p.add_argument("--rate", type=float, default=1000.0,
+                   help="Sample rate per channel in S/s for --continuous (default 1000, max 1250 with 8 ch)")
+    p.add_argument("--interval", type=float, default=0.5,
+                   help="Seconds between printed updates for --continuous (default 0.5)")
+    p.add_argument("--csv", help="Log every sample to this CSV file (with --continuous)")
+    args = p.parse_args()
+
+    devices = find_usb6000_devices(args.device)
+    if not devices:
+        all_devs = [f"{d.name} ({d.product_type})" for d in System.local().devices]
+        msg = f"No {PRODUCT_TYPE} found"
+        if args.device:
+            msg += f" named '{args.device}'"
+        msg += ". NI-DAQmx sees: " + (", ".join(all_devs) if all_devs else "no devices")
+        sys.exit(msg + "\nCheck the USB cable and that the device appears in NI MAX.")
+
+    print(f"Found {len(devices)} {PRODUCT_TYPE} device(s):")
+    for d in devices:
+        describe(d)
+
+    try:
+        if args.continuous:
+            read_continuous(devices, args.rate, args.interval, args.csv)
+        else:
+            read_once(devices)
+    except nidaqmx.errors.DaqError as e:
+        sys.exit(f"DAQmx error: {e}")
+
+
+if __name__ == "__main__":
+    main()
