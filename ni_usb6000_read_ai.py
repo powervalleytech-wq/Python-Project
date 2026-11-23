@@ -114,8 +114,11 @@ def task_channel_names(device):
 def read_continuous(devices, rate, print_every, csv_path):
     """Hardware-timed acquisition on all devices until Ctrl+C.
 
-    Prints the mean of each channel every `print_every` seconds and, if
-    `csv_path` is given, logs every sample.
+    Every `print_every` seconds (default 1 s) prints how many samples were
+    read per channel, the total so far, the measured rate, and the mean of
+    each channel. If `csv_path` is given, every sample is logged.
+    (Printing all ~10,000 values per second to the terminal is too slow -
+    the device buffer would overflow - so use --csv to see every sample.)
     """
     tasks = []
     writer = None
@@ -145,13 +148,14 @@ def read_continuous(devices, rate, print_every, csv_path):
 
         print("\nAcquiring - press Ctrl+C to stop.\n")
         sample_counts = {dev.name: 0 for dev, _, _ in tasks}
+        t_start = time.monotonic()
         while True:
             t0 = time.monotonic()
             stamp = datetime.now().isoformat(timespec="milliseconds")
             lines = []
             for dev, task, dev_rate in tasks:
                 # Read one block of samples: n = rate x interval samples per
-                # channel (at ~3333 S/s x 0.5 s = ~1666 samples, each ~0.3 ms
+                # channel (at ~3333 S/s x 1 s = ~3333 samples, each ~0.3 ms
                 # apart). The block is averaged for printing; the CSV gets
                 # every sample.
                 n = max(int(dev_rate * print_every), 1)
@@ -161,7 +165,12 @@ def read_continuous(devices, rate, print_every, csv_path):
                     data = [data]
                 names = task_channel_names(dev)
                 means = [sum(ch) / len(ch) for ch in data]
-                lines.append(f"{dev.name}: " + "  ".join(
+                total = sample_counts[dev.name] + len(data[0])
+                measured = total / max(time.monotonic() - t_start, 1e-9)
+                lines.append(
+                    f"{dev.name}: {len(data[0])} samples/ch read "
+                    f"(x{len(data)} ch = {len(data[0]) * len(data)} values), "
+                    f"total {total}/ch, measured {measured:.0f} S/s/ch | " + "  ".join(
                     f"{nm}={m:+7.3f}V" for nm, m in zip(names, means)))
 
                 if writer:
@@ -195,8 +204,8 @@ def main():
     p.add_argument("--rate", type=float, default=None,
                    help="Sample rate per channel in S/s (default: fastest possible, "
                         "~3333 S/s = ~0.3 ms with 3 channels)")
-    p.add_argument("--interval", type=float, default=0.5,
-                   help="Seconds between printed updates (default 0.5)")
+    p.add_argument("--interval", type=float, default=1.0,
+                   help="Seconds between printed updates (default 1.0)")
     p.add_argument("--csv", help="Log every sample to this CSV file")
     args = p.parse_args()
 
