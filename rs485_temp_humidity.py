@@ -1,0 +1,258 @@
+"""
+DFRobot Industrial-Grade RS485 Temperature & Humidity Sensor reader for the
+LattePanda 3 Delta with the RS485 Connector Expansion Shield (V1).
+
+Product: https://www.dfrobot.com/product-2279.html
+
+Wiring (sensor -> shield):
+    A+  -> A
+    B-  -> B
+    V+  -> 12V   (the sensor needs 12 V; make sure the shield's 12V pin is powered)
+    GND -> GND
+
+The shield sits on the LattePanda's onboard Arduino (ATmega32U4, "LattePanda
+Leonardo"), so the PC cannot reach the RS485 bus directly. Upload
+rs485_bridge/rs485_bridge.ino to the Leonardo first (Arduino IDE: Board =
+Arduino Leonardo), close the Arduino IDE, then run this script on the
+Leonardo's port (e.g. COM3). The bridge follows the baud rate this script opens
+the port with, so --baud sets the real RS485 speed.
+If you use a USB-to-RS485 adapter instead, just point --port at the adapter.
+
+Protocol: Modbus RTU, 8 data bits, no parity, 1 stop bit.
+    Defaults: slave address 1, 9600 baud (use --scan if the sensor does not answer)
+    Function 0x03 (read holding registers), 2 registers from 0x0000:
+        register 0x0000 = humidity    x10, unsigned  (e.g. 658 -> 65.8 %RH)
+        register 0x0001 = temperature x10, signed    (e.g. 0xFF9B -> -10.1 C)
+    Request:  01 03 00 00 00 02 C4 0B
+    Reply:    01 03 04 [hum hi][hum lo][temp hi][temp lo] [crc lo][crc hi]
+
+Install:  pip install pyserial
+
+Usage:
+    python rs485_temp_humidity.py --list                   # show serial ports
+    python rs485_temp_humidity.py --port COM3              # read once per second
+    python rs485_temp_humidity.py --port COM3 --interval 5 --csv th_log.csv
+    python rs485_temp_humidity.py --port COM3 --once
+    python rs485_temp_humidity.py --port COM3 --scan       # find address / baud
+    python rs485_temp_humidity.py --port COM3 --diagnose   # show raw bytes
+    python rs485_temp_humidity.py --selftest               # no hardware needed
+"""
+
+import argparse
+import csv
+import struct
+import sys
+import time
+from datetime import datetime
+
+try:
+    import serial
+    import serial.tools.list_ports
+except ImportError:  # allow --selftest without pyserial
+    serial = None
+
+DEFAULT_BAUD = 9600
+DEFAULT_ADDRESS = 1
+REG_START = 0x0000      # humidity, then temperature
+REG_COUNT = 2
+FUNC_READ_HOLDING = 0x03
+# 1200 is left out on purpose: opening a Leonardo port at 1200 baud resets it
+# into the bootloader.
+SCAN_BAUDS = (9600, 4800, 2400, 19200, 38400, 57600, 115200)
+
+
+class ModbusError(Exception):
+    pass
+
+
+def crc16_modbus(data: bytes) -> int:
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ 0xA001
+            else:
+                crc >>= 1
+    return crc
+
+
+def build_read_request(address: int, start: int, count: int) -> bytes:
+    frame = struct.pack(">BBHH", address, FUNC_READ_HOLDING, start, count)
+    return frame + struct.pack("<H", crc16_modbus(frame))
+
+
+def parse_read_reply(reply: bytes, address: int, count: int) -> list:
+    """Check a function-0x03 reply and return its register values."""
+    if len(reply) >= 5 and reply[1] == FUNC_READ_HOLDING | 0x80:
+        raise ModbusError(f"sensor returned Modbus exception code {reply[2]}")
+    expected = 5 + 2 * count
+    if len(reply) < expected:
+        raise ModbusError(f"short reply ({len(reply)} of {expected} bytes): {reply.hex(' ')}")
+    reply = reply[:expected]
+    if struct.unpack("<H", reply[-2:])[0] != crc16_modbus(reply[:-2]):
+        raise ModbusError(f"CRC mismatch: {reply.hex(' ')}")
+    if reply[0] != address or reply[1] != FUNC_READ_HOLDING or reply[2] != 2 * count:
+        raise ModbusError(f"unexpected reply header: {reply.hex(' ')}")
+    return list(struct.unpack(f">{count}H", reply[3:3 + 2 * count]))
+
+
+def decode(registers: list) -> tuple:
+    """Return (temperature_C, humidity_%RH) from the two registers."""
+    humidity = registers[0] / 10.0
+    temp_raw = registers[1] - 0x10000 if registers[1] & 0x8000 else registers[1]
+    return temp_raw / 10.0, humidity
+
+
+class Sensor:
+    def __init__(self, port: str, baud: int, address: int, timeout: float = 0.5,
+                 verbose: bool = False):
+        self.address = address
+        self.timeout = timeout
+        self.verbose = verbose
+        self.ser = serial.Serial(port, baud, bytesize=8, parity="N", stopbits=1,
+                                 timeout=0.05)
+        # The Leonardo bridge needs a moment after the port opens.
+        time.sleep(0.5)
+        self.ser.reset_input_buffer()
+
+    def close(self):
+        self.ser.close()
+
+    def read_registers(self, start: int = REG_START, count: int = REG_COUNT) -> list:
+        request = build_read_request(self.address, start, count)
+        self.ser.reset_input_buffer()
+        self.ser.write(request)
+        self.ser.flush()
+        if self.verbose:
+            print(f"  TX: {request.hex(' ')}")
+
+        expected = 5 + 2 * count
+        reply = b""
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            reply += self.ser.read(expected - len(reply))
+            if len(reply) >= expected:
+                break
+            if len(reply) >= 5 and reply[1] & 0x80:  # exception reply is 5 bytes
+                break
+        if self.verbose:
+            print(f"  RX: {reply.hex(' ') if reply else '(nothing)'}")
+        if not reply:
+            raise ModbusError("no reply (check wiring, 12 V power, address and baud; try --scan)")
+        return parse_read_reply(reply, self.address, count)
+
+    def read(self) -> tuple:
+        return decode(self.read_registers())
+
+
+def list_ports():
+    ports = list(serial.tools.list_ports.comports())
+    if not ports:
+        print("No serial ports found.")
+    for p in ports:
+        print(f"{p.device:15} {p.description}")
+
+
+def scan(port: str, addresses) -> bool:
+    print("Scanning (Ctrl+C to stop)...")
+    for baud in SCAN_BAUDS:
+        print(f"  {baud} baud ...")
+        sensor = Sensor(port, baud, DEFAULT_ADDRESS, timeout=0.2)
+        try:
+            for addr in addresses:
+                sensor.address = addr
+                try:
+                    temp, hum = sensor.read()
+                except ModbusError:
+                    continue
+                print(f"Found sensor: address {addr}, {baud} baud -> "
+                      f"{temp:.1f} C, {hum:.1f} %RH")
+                print(f"Run: python {sys.argv[0]} --port {port} --baud {baud} --address {addr}")
+                return True
+        finally:
+            sensor.close()
+    print("No sensor answered. Check A/B wiring (try swapping A and B), 12 V power, "
+          "and that the bridge sketch is running.")
+    return False
+
+
+def selftest():
+    req = build_read_request(1, 0, 2)
+    assert req.hex() == "010300000002c40b", req.hex()
+    # Example reply: 65.8 %RH, -10.1 C
+    body = bytes.fromhex("0103040292ff9b")
+    reply = body + struct.pack("<H", crc16_modbus(body))
+    temp, hum = decode(parse_read_reply(reply, 1, 2))
+    assert (temp, hum) == (-10.1, 65.8), (temp, hum)
+    try:
+        parse_read_reply(reply[:-1] + b"\x00", 1, 2)
+        raise AssertionError("bad CRC not detected")
+    except ModbusError:
+        pass
+    print("Self-test passed.")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Read the DFRobot RS485 temperature & humidity sensor")
+    ap.add_argument("--port", help="serial port, e.g. COM3 or /dev/ttyACM0")
+    ap.add_argument("--baud", type=int, default=DEFAULT_BAUD, help=f"RS485 baud (default {DEFAULT_BAUD})")
+    ap.add_argument("--address", type=int, default=DEFAULT_ADDRESS,
+                    help=f"Modbus slave address (default {DEFAULT_ADDRESS})")
+    ap.add_argument("--interval", type=float, default=1.0, help="seconds between readings (default 1)")
+    ap.add_argument("--once", action="store_true", help="take one reading and exit")
+    ap.add_argument("--csv", help="also log readings to this CSV file")
+    ap.add_argument("--list", action="store_true", help="list serial ports and exit")
+    ap.add_argument("--scan", action="store_true", help="search for the sensor's address and baud")
+    ap.add_argument("--scan-max", type=int, default=10, help="highest address to try in --scan (default 10)")
+    ap.add_argument("--diagnose", action="store_true", help="print raw bytes sent and received")
+    ap.add_argument("--selftest", action="store_true", help="test the protocol code without hardware")
+    args = ap.parse_args()
+
+    if args.selftest:
+        selftest()
+        return
+    if serial is None:
+        sys.exit("pyserial is not installed: pip install pyserial")
+    if args.list or not args.port:
+        if not args.port:
+            print("Give the port with --port. Available ports:")
+        list_ports()
+        return
+    if args.scan:
+        sys.exit(0 if scan(args.port, range(1, args.scan_max + 1)) else 1)
+
+    sensor = Sensor(args.port, args.baud, args.address, verbose=args.diagnose)
+    csv_file = writer = None
+    if args.csv:
+        csv_file = open(args.csv, "a", newline="")
+        writer = csv.writer(csv_file)
+        if csv_file.tell() == 0:
+            writer.writerow(["timestamp", "temperature_C", "humidity_%RH"])
+
+    print(f"Reading {args.port}, address {args.address}, {args.baud} baud. Ctrl+C to stop.")
+    try:
+        while True:
+            start = time.monotonic()
+            stamp = datetime.now().isoformat(timespec="seconds")
+            try:
+                temp, hum = sensor.read()
+                print(f"{stamp}  Temperature: {temp:6.1f} C   Humidity: {hum:5.1f} %RH")
+                if writer:
+                    writer.writerow([stamp, temp, hum])
+                    csv_file.flush()
+            except ModbusError as e:
+                print(f"{stamp}  Read failed: {e}")
+            if args.once:
+                break
+            time.sleep(max(0.0, args.interval - (time.monotonic() - start)))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sensor.close()
+        if csv_file:
+            csv_file.close()
+
+
+if __name__ == "__main__":
+    main()
