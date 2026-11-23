@@ -20,11 +20,18 @@
 // HIGH while sending and LOW while listening. DFRobot shields use D2 for this.
 // If your shield switches direction automatically, this pin is harmless.
 // Set DE_PIN to -1 to disable it.
+//
+// Onboard LED (D13): blinks 3 times at start-up (sketch is running), then lights
+// up whenever bytes arrive FROM the RS485 bus. If it never lights while the
+// Python script is polling, nothing is coming back from the sensor.
 
 const int  DE_PIN       = 2;
 const long DEFAULT_BAUD = 9600;
 
+const int  LED_PIN      = 13;
+
 long currentBaud = 0;
+unsigned long lastRxMs = 0;
 
 void setRs485Baud(long baud) {
   if (baud < 1200 || baud > 115200) baud = DEFAULT_BAUD;  // ignore odd USB settings
@@ -38,6 +45,11 @@ void setup() {
   if (DE_PIN >= 0) {
     pinMode(DE_PIN, OUTPUT);
     digitalWrite(DE_PIN, LOW);  // listen
+  }
+  pinMode(LED_PIN, OUTPUT);
+  for (int i = 0; i < 3; i++) {   // "I am alive"
+    digitalWrite(LED_PIN, HIGH); delay(150);
+    digitalWrite(LED_PIN, LOW);  delay(150);
   }
   Serial.begin(115200);  // USB link to the PC (speed is ignored on USB)
   setRs485Baud(DEFAULT_BAUD);
@@ -55,5 +67,9 @@ void loop() {
   }
 
   // RS485 -> PC
-  while (Serial1.available()) Serial.write(Serial1.read());
+  while (Serial1.available()) {
+    Serial.write(Serial1.read());
+    lastRxMs = millis();
+  }
+  digitalWrite(LED_PIN, (lastRxMs != 0 && millis() - lastRxMs < 200) ? HIGH : LOW);
 }
