@@ -33,6 +33,7 @@ Usage:
     python rs485_temp_humidity.py --port COM3              # read once per second
     python rs485_temp_humidity.py --port COM3 --interval 5 --csv th_log.csv
     python rs485_temp_humidity.py --port COM3 --once
+    python rs485_temp_humidity.py --port COM3 --check-bridge  # is the bridge sketch running?
     python rs485_temp_humidity.py --port COM3 --scan       # find address / baud
     python rs485_temp_humidity.py --port COM3 --diagnose   # show raw bytes
     python rs485_temp_humidity.py --selftest               # no hardware needed
@@ -156,6 +157,39 @@ def list_ports():
         print(f"{p.device:15} {p.description}")
 
 
+BRIDGE_CHECK_BAUD = 14400  # must match CHECK_BAUD in rs485_bridge.ino
+
+
+def check_bridge(port: str) -> bool:
+    """Ask the Leonardo bridge sketch to identify itself (does not touch RS485)."""
+    print(f"Asking the bridge sketch on {port} to identify itself...")
+    with serial.Serial(port, BRIDGE_CHECK_BAUD, timeout=0.1) as ser:
+        ser.dtr = True
+        time.sleep(0.5)
+        ser.reset_input_buffer()
+        ser.write(b"?")
+        ser.flush()
+        reply = b""
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and b"\n" not in reply:
+            reply += ser.read(64)
+    text = reply.decode("ascii", "replace").strip()
+    if text.startswith("RS485-BRIDGE OK"):
+        print(f"Bridge is running: {text}")
+        print("  tx = bytes the bridge sent to the RS485 shield since power-up")
+        print("  rx = bytes the bridge received back from the RS485 bus")
+        print("If tx > 0 but rx = 0 after a --scan, the sensor never answered: "
+              "check 12 V, A/B wiring and the shield's switches.")
+        return True
+    if text:
+        print(f"Got an unexpected answer: {reply!r}")
+    else:
+        print("No answer. The bridge sketch is not running on this port: re-upload "
+              "rs485_bridge/rs485_bridge.ino (Board: Arduino Leonardo, the Leonardo's "
+              "port), and check with --list that this is the Leonardo's port.")
+    return False
+
+
 def scan(port: str, addresses) -> bool:
     print("Scanning (Ctrl+C to stop)...")
     heard_anything = False
@@ -217,6 +251,8 @@ def main():
     ap.add_argument("--list", action="store_true", help="list serial ports and exit")
     ap.add_argument("--scan", action="store_true", help="search for the sensor's address and baud")
     ap.add_argument("--scan-max", type=int, default=10, help="highest address to try in --scan (default 10)")
+    ap.add_argument("--check-bridge", action="store_true",
+                    help="check that the Leonardo bridge sketch is running on --port")
     ap.add_argument("--diagnose", action="store_true", help="print raw bytes sent and received")
     ap.add_argument("--selftest", action="store_true", help="test the protocol code without hardware")
     args = ap.parse_args()
@@ -231,6 +267,8 @@ def main():
             print("Give the port with --port. Available ports:")
         list_ports()
         return
+    if args.check_bridge:
+        sys.exit(0 if check_bridge(args.port) else 1)
     if args.scan:
         sys.exit(0 if scan(args.port, range(1, args.scan_max + 1)) else 1)
 
