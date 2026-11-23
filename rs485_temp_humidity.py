@@ -110,6 +110,7 @@ class Sensor:
         self.address = address
         self.timeout = timeout
         self.verbose = verbose
+        self.last_reply = b""
         self.ser = serial.Serial(port, baud, bytesize=8, parity="N", stopbits=1,
                                  timeout=0.05)
         # The Leonardo bridge needs a moment after the port opens.
@@ -136,6 +137,7 @@ class Sensor:
                 break
             if len(reply) >= 5 and reply[1] & 0x80:  # exception reply is 5 bytes
                 break
+        self.last_reply = reply
         if self.verbose:
             print(f"  RX: {reply.hex(' ') if reply else '(nothing)'}")
         if not reply:
@@ -156,6 +158,7 @@ def list_ports():
 
 def scan(port: str, addresses) -> bool:
     print("Scanning (Ctrl+C to stop)...")
+    heard_anything = False
     for baud in SCAN_BAUDS:
         print(f"  {baud} baud ...")
         sensor = Sensor(port, baud, DEFAULT_ADDRESS, timeout=0.2)
@@ -165,6 +168,10 @@ def scan(port: str, addresses) -> bool:
                 try:
                     temp, hum = sensor.read()
                 except ModbusError:
+                    if sensor.last_reply:
+                        heard_anything = True
+                        print(f"    address {addr}: got bytes but not a valid reply: "
+                              f"{sensor.last_reply.hex(' ')}")
                     continue
                 print(f"Found sensor: address {addr}, {baud} baud -> "
                       f"{temp:.1f} C, {hum:.1f} %RH")
@@ -172,8 +179,13 @@ def scan(port: str, addresses) -> bool:
                 return True
         finally:
             sensor.close()
-    print("No sensor answered. Check A/B wiring (try swapping A and B), 12 V power, "
-          "and that the bridge sketch is running.")
+    if heard_anything:
+        print("No valid reply, but bytes did come back (see above): the bus is alive. "
+              "Try swapping A and B, and send these bytes for analysis.")
+    else:
+        print("Not a single byte came back at any baud. Check: 12 V really reaches the "
+              "sensor (measure V+ to GND), the port is the Leonardo's, the bridge sketch is "
+              "uploaded, the shield's switches, and try swapping A and B.")
     return False
 
 
