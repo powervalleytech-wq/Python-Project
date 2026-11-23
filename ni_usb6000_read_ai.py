@@ -11,10 +11,18 @@ Requirements
 
 Usage
 -----
-    python ni_usb6000_read_ai.py                 # list devices, read every AI once
-    python ni_usb6000_read_ai.py --continuous    # print readings until Ctrl+C
-    python ni_usb6000_read_ai.py --continuous --rate 500 --csv ai_log.csv
+    python ni_usb6000_read_ai.py                 # read all AI continuously until Ctrl+C
+    python ni_usb6000_read_ai.py --rate 500 --csv ai_log.csv
+    python ni_usb6000_read_ai.py --once          # read every AI one time and exit
     python ni_usb6000_read_ai.py --device Dev1   # only one specific device
+
+Sample time
+-----------
+Default --rate is 1000 S/s per channel -> sample time = 1 / 1000 = 1 ms
+per channel (all 8 channels are sampled once every 1 ms). The USB-6000
+scans the 8 channels one after another with a single ADC, so the total
+rate is 8 x 1000 = 8000 S/s, below the 10 kS/s device limit. The fastest
+possible is 10000 / 8 = 1250 S/s per channel = 0.8 ms sample time.
 """
 
 import argparse
@@ -62,6 +70,11 @@ def make_ai_task(device, rate=None, buffer_seconds=1.0):
             max_val=V_MAX,
         )
     if rate:
+        # *** SAMPLE TIME IS SET HERE ***
+        # The device's hardware sample clock ticks `rate` times per second;
+        # on each tick all channels (AI0..AI7) are sampled once.
+        #   sample time = 1 / rate   (default 1000 S/s -> 1 ms per sample)
+        # The buffer holds `buffer_seconds` worth of samples (default 1 s).
         task.timing.cfg_samp_clk_timing(
             rate,
             sample_mode=AcquisitionType.CONTINUOUS,
@@ -108,6 +121,8 @@ def read_continuous(devices, rate, print_every, csv_path):
             if dev_rate < rate:
                 print(f"  {dev.name}: rate limited to {dev_rate:.0f} S/s per channel "
                       f"(10 kS/s shared by {len(dev.ai_physical_chans)} channels)")
+            print(f"  {dev.name}: {dev_rate:.0f} S/s per channel -> "
+                  f"sample time {1000.0 / dev_rate:.3f} ms")
             task = make_ai_task(dev, rate=dev_rate)
             tasks.append((dev, task, dev_rate))
 
@@ -127,6 +142,10 @@ def read_continuous(devices, rate, print_every, csv_path):
             stamp = datetime.now().isoformat(timespec="milliseconds")
             lines = []
             for dev, task, dev_rate in tasks:
+                # Read one block of samples: n = rate x interval samples per
+                # channel (default 1000 S/s x 0.5 s = 500 samples, each 1 ms
+                # apart). The block is averaged for printing; the CSV gets
+                # every sample.
                 n = max(int(dev_rate * print_every), 1)
                 data = task.read(number_of_samples_per_channel=n, timeout=print_every + 5)
                 # data: list of channels, each a list of n samples
@@ -163,12 +182,14 @@ def read_continuous(devices, rate, print_every, csv_path):
 def main():
     p = argparse.ArgumentParser(description="Read all AI channels of NI USB-6000 devices.")
     p.add_argument("--device", help="Only use this device name (e.g. Dev1); default: all USB-6000s")
-    p.add_argument("--continuous", action="store_true", help="Acquire continuously until Ctrl+C")
+    p.add_argument("--once", action="store_true",
+                   help="Read every AI channel one time and exit (default: read continuously)")
     p.add_argument("--rate", type=float, default=1000.0,
-                   help="Sample rate per channel in S/s for --continuous (default 1000, max 1250 with 8 ch)")
+                   help="Sample rate per channel in S/s (default 1000 = 1 ms sample time; "
+                        "max 1250 = 0.8 ms with 8 channels)")
     p.add_argument("--interval", type=float, default=0.5,
-                   help="Seconds between printed updates for --continuous (default 0.5)")
-    p.add_argument("--csv", help="Log every sample to this CSV file (with --continuous)")
+                   help="Seconds between printed updates (default 0.5)")
+    p.add_argument("--csv", help="Log every sample to this CSV file")
     args = p.parse_args()
 
     devices = find_usb6000_devices(args.device)
@@ -185,10 +206,10 @@ def main():
         describe(d)
 
     try:
-        if args.continuous:
-            read_continuous(devices, args.rate, args.interval, args.csv)
-        else:
+        if args.once:
             read_once(devices)
+        else:
+            read_continuous(devices, args.rate, args.interval, args.csv)
     except nidaqmx.errors.DaqError as e:
         sys.exit(f"DAQmx error: {e}")
 
