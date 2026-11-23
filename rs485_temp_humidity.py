@@ -35,6 +35,7 @@ Usage:
     python rs485_temp_humidity.py --port COM3 --once
     python rs485_temp_humidity.py --port COM3 --check-bridge  # is the bridge sketch running?
     python rs485_temp_humidity.py --port COM3 --scan       # find address / baud
+    python rs485_temp_humidity.py --scan                   # try every serial port
     python rs485_temp_humidity.py --port COM3 --diagnose   # show raw bytes
     python rs485_temp_humidity.py --selftest               # no hardware needed
 """
@@ -200,7 +201,11 @@ def scan(port: str, addresses) -> bool:
     heard_anything = False
     for baud in SCAN_BAUDS:
         print(f"  {baud} baud ...")
-        sensor = Sensor(port, baud, DEFAULT_ADDRESS, timeout=1.0)
+        try:
+            sensor = Sensor(port, baud, DEFAULT_ADDRESS, timeout=1.0)
+        except (serial.SerialException, OSError) as e:
+            print(f"    cannot open {port}: {e}")
+            return False
         try:
             for addr in addresses:
                 sensor.address = addr
@@ -271,6 +276,14 @@ def main():
         return
     if serial is None:
         sys.exit("pyserial is not installed: pip install pyserial")
+    if args.scan and not args.port:
+        ports = [p.device for p in serial.tools.list_ports.comports()]
+        print(f"No --port given: scanning every serial port: {', '.join(ports) or 'none'}")
+        for port in ports:
+            print(f"=== {port} ===")
+            if scan(port, range(1, args.scan_max + 1)):
+                return
+        sys.exit(1)
     if args.list or not args.port:
         if not args.port:
             print("Give the port with --port. Available ports:")
