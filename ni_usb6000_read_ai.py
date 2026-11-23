@@ -1,5 +1,6 @@
 """
-Read all analog input (AI) channels of every NI USB-6000 connected to this PC.
+Read analog inputs AI0, AI1 and AI2 of every NI USB-6000 connected to this PC,
+as fast as the device allows.
 
 The USB-6000 has 8 single-ended (RSE) analog inputs, AI0..AI7, with a fixed
 +/-10 V range and a 10 kS/s aggregate sample rate shared by all channels.
@@ -11,18 +12,20 @@ Requirements
 
 Usage
 -----
-    python ni_usb6000_read_ai.py                 # read all AI continuously until Ctrl+C
-    python ni_usb6000_read_ai.py --rate 500 --csv ai_log.csv
-    python ni_usb6000_read_ai.py --once          # read every AI one time and exit
+    python ni_usb6000_read_ai.py                 # read AI0-AI2 continuously, fastest rate
+    python ni_usb6000_read_ai.py --csv ai_log.csv   # also save every sample
+    python ni_usb6000_read_ai.py --rate 1000     # slower: 1000 S/s per channel (1 ms)
+    python ni_usb6000_read_ai.py --once          # read AI0-AI2 one time and exit
     python ni_usb6000_read_ai.py --device Dev1   # only one specific device
 
 Sample time
 -----------
-Default --rate is 1000 S/s per channel -> sample time = 1 / 1000 = 1 ms
-per channel (all 8 channels are sampled once every 1 ms). The USB-6000
-scans the 8 channels one after another with a single ADC, so the total
-rate is 8 x 1000 = 8000 S/s, below the 10 kS/s device limit. The fastest
-possible is 10000 / 8 = 1250 S/s per channel = 0.8 ms sample time.
+The USB-6000 has one ADC that scans the channels one after another, with a
+total limit of 10 kS/s shared by all channels read. Reading only the 3
+channels in CHANNELS gives the fastest rate per channel:
+    10000 / 3 = ~3333 S/s per channel -> sample time = 1 / 3333 = ~0.3 ms
+By default the script uses this maximum. The exact rate the device runs at
+is printed at startup (the driver may round it slightly).
 """
 
 import argparse
@@ -41,6 +44,9 @@ except ImportError:
 PRODUCT_TYPE = "USB-6000"
 V_MIN, V_MAX = -10.0, 10.0  # the USB-6000's only input range
 
+# Channels to read. Fewer channels = faster rate per channel (10 kS/s total).
+CHANNELS = ["ai0", "ai1", "ai2"]
+
 
 def find_usb6000_devices(name=None):
     """Return the NI USB-6000 devices known to NI-DAQmx (optionally only `name`)."""
@@ -56,15 +62,15 @@ def find_usb6000_devices(name=None):
 
 
 def make_ai_task(device, rate=None, buffer_seconds=1.0):
-    """Create a task with every AI channel of `device`.
+    """Create a task with the CHANNELS (AI0-AI2) of `device`.
 
     With `rate` (samples/s per channel) the task is hardware-timed and
     continuous; without it the task does on-demand (software-timed) reads.
     """
     task = nidaqmx.Task(f"{device.name}_AI")
-    for chan in device.ai_physical_chans:
+    for chan in CHANNELS:
         task.ai_channels.add_ai_voltage_chan(
-            chan.name,
+            f"{device.name}/{chan}",
             terminal_config=TerminalConfiguration.RSE,  # USB-6000 is RSE only
             min_val=V_MIN,
             max_val=V_MAX,
@@ -73,7 +79,7 @@ def make_ai_task(device, rate=None, buffer_seconds=1.0):
         # *** SAMPLE TIME IS SET HERE ***
         # The device's hardware sample clock ticks `rate` times per second;
         # on each tick all channels (AI0..AI7) are sampled once.
-        #   sample time = 1 / rate   (default 1000 S/s -> 1 ms per sample)
+        #   sample time = 1 / rate   (default max: 10000/3 = ~3333 S/s -> ~0.3 ms)
         # The buffer holds `buffer_seconds` worth of samples (default 1 s).
         task.timing.cfg_samp_clk_timing(
             rate,
@@ -90,7 +96,7 @@ def describe(device):
 
 
 def read_once(devices):
-    """Take one sample from every AI channel of every device and print it."""
+    """Take one sample from AI0-AI2 of every device and print it."""
     for dev in devices:
         with make_ai_task(dev) as task:
             values = task.read()  # one value per channel
@@ -102,7 +108,7 @@ def read_once(devices):
 
 
 def task_channel_names(device):
-    return [c.name.split("/")[-1] for c in device.ai_physical_chans]
+    return [c.upper() for c in CHANNELS]
 
 
 def read_continuous(devices, rate, print_every, csv_path):
@@ -116,14 +122,16 @@ def read_continuous(devices, rate, print_every, csv_path):
     csv_file = None
     try:
         for dev in devices:
-            max_rate = dev.ai_max_multi_chan_rate / len(dev.ai_physical_chans)
-            dev_rate = min(rate, max_rate)
-            if dev_rate < rate:
+            # Fastest possible rate per channel = device total (10 kS/s) / channels
+            max_rate = dev.ai_max_multi_chan_rate / len(CHANNELS)
+            dev_rate = max_rate if rate is None else min(rate, max_rate)
+            if rate is not None and dev_rate < rate:
                 print(f"  {dev.name}: rate limited to {dev_rate:.0f} S/s per channel "
-                      f"(10 kS/s shared by {len(dev.ai_physical_chans)} channels)")
-            print(f"  {dev.name}: {dev_rate:.0f} S/s per channel -> "
-                  f"sample time {1000.0 / dev_rate:.3f} ms")
+                      f"(10 kS/s shared by {len(CHANNELS)} channels)")
             task = make_ai_task(dev, rate=dev_rate)
+            dev_rate = task.timing.samp_clk_rate  # actual rate the driver set
+            print(f"  {dev.name}: reading {', '.join(task_channel_names(dev))} at "
+                  f"{dev_rate:.1f} S/s per channel -> sample time {1000.0 / dev_rate:.3f} ms")
             tasks.append((dev, task, dev_rate))
 
         if csv_path:
@@ -143,7 +151,7 @@ def read_continuous(devices, rate, print_every, csv_path):
             lines = []
             for dev, task, dev_rate in tasks:
                 # Read one block of samples: n = rate x interval samples per
-                # channel (default 1000 S/s x 0.5 s = 500 samples, each 1 ms
+                # channel (at ~3333 S/s x 0.5 s = ~1666 samples, each ~0.3 ms
                 # apart). The block is averaged for printing; the CSV gets
                 # every sample.
                 n = max(int(dev_rate * print_every), 1)
@@ -180,13 +188,13 @@ def read_continuous(devices, rate, print_every, csv_path):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Read all AI channels of NI USB-6000 devices.")
+    p = argparse.ArgumentParser(description="Read AI0-AI2 of NI USB-6000 devices at the fastest rate.")
     p.add_argument("--device", help="Only use this device name (e.g. Dev1); default: all USB-6000s")
     p.add_argument("--once", action="store_true",
-                   help="Read every AI channel one time and exit (default: read continuously)")
-    p.add_argument("--rate", type=float, default=1000.0,
-                   help="Sample rate per channel in S/s (default 1000 = 1 ms sample time; "
-                        "max 1250 = 0.8 ms with 8 channels)")
+                   help="Read AI0-AI2 one time and exit (default: read continuously)")
+    p.add_argument("--rate", type=float, default=None,
+                   help="Sample rate per channel in S/s (default: fastest possible, "
+                        "~3333 S/s = ~0.3 ms with 3 channels)")
     p.add_argument("--interval", type=float, default=0.5,
                    help="Seconds between printed updates (default 0.5)")
     p.add_argument("--csv", help="Log every sample to this CSV file")
