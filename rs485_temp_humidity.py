@@ -22,7 +22,9 @@ the port with, so --baud sets the real RS485 speed.
 If you use a USB-to-RS485 adapter instead, just point --port at the adapter.
 
 Protocol: Modbus RTU, 8 data bits, no parity, 1 stop bit.
-    Defaults: slave address 1, 9600 baud (use --scan if the sensor does not answer)
+    Defaults: slave address 1, 9600 baud (SEN0438 manual). The address is set by
+    an 8-way DIP switch inside the sensor (switch 1..8 = 1,2,4,...,128).
+    Power: 12-36 V DC (the manual's wiring diagram shows a 15-36 V supply).
     Function 0x03 (read holding registers), 2 registers from 0x0000:
         register 0x0000 = humidity    x10, unsigned  (e.g. 658 -> 65.8 %RH)
         register 0x0001 = temperature x10, signed    (e.g. 0xFF9B -> -10.1 C)
@@ -63,7 +65,8 @@ REG_COUNT = 2
 FUNC_READ_HOLDING = 0x03
 # 1200 is left out on purpose: opening a Leonardo port at 1200 baud resets it
 # into the bootloader.
-SCAN_BAUDS = (9600, 4800, 2400, 19200, 38400, 57600, 115200)
+SCAN_BAUDS = (9600,)  # SEN0438 manual: 9600 baud, address set by an internal DIP switch
+ALL_SCAN_BAUDS = (9600, 4800, 2400, 19200, 38400, 57600, 115200)
 
 
 class ModbusError(Exception):
@@ -204,13 +207,13 @@ def check_bridge(port: str) -> bool:
     return False
 
 
-def scan(port: str, addresses) -> bool:
+def scan(port: str, addresses, bauds=SCAN_BAUDS) -> bool:
     print("Scanning (Ctrl+C to stop)...")
     heard_anything = False
-    for baud, rts in [(b, r) for b in SCAN_BAUDS for r in (True, False)]:
+    for baud, rts in [(b, r) for b in bauds for r in (True, False)]:
         print(f"  {baud} baud, RTS {'on' if rts else 'off'} ...")
         try:
-            sensor = Sensor(port, baud, DEFAULT_ADDRESS, timeout=1.0, rts=rts)
+            sensor = Sensor(port, baud, DEFAULT_ADDRESS, timeout=0.3, rts=rts)
         except (serial.SerialException, OSError) as e:
             print(f"    cannot open {port}: {e}")
             return False
@@ -258,6 +261,9 @@ def selftest():
         raise AssertionError("bad CRC not detected")
     except ModbusError:
         pass
+    # Example reply printed in the SEN0438 manual: 47.1 %RH, 21.4 C
+    manual = bytes.fromhex("01030401D700D6CA69")
+    assert decode(parse_read_reply(manual, 1, 2)) == (21.4, 47.1)
     print("Self-test passed.")
 
 
@@ -272,7 +278,8 @@ def main():
     ap.add_argument("--csv", help="also log readings to this CSV file")
     ap.add_argument("--list", action="store_true", help="list serial ports and exit")
     ap.add_argument("--scan", action="store_true", help="search for the sensor's address and baud")
-    ap.add_argument("--scan-max", type=int, default=10, help="highest address to try in --scan (default 10)")
+    ap.add_argument("--scan-max", type=int, default=247, help="highest address to try in --scan (default 247)")
+    ap.add_argument("--scan-all-bauds", action="store_true", help="--scan also tries other baud rates (slow)")
     ap.add_argument("--check-bridge", action="store_true",
                     help="check that the Leonardo bridge sketch is running on --port")
     ap.add_argument("--rts", choices=("on", "off"), default="on",
@@ -286,12 +293,13 @@ def main():
         return
     if serial is None:
         sys.exit("pyserial is not installed: pip install pyserial")
+    bauds = ALL_SCAN_BAUDS if args.scan_all_bauds else SCAN_BAUDS
     if args.scan and not args.port:
         ports = [p.device for p in serial.tools.list_ports.comports()]
         print(f"No --port given: scanning every serial port: {', '.join(ports) or 'none'}")
         for port in ports:
             print(f"=== {port} ===")
-            if scan(port, range(1, args.scan_max + 1)):
+            if scan(port, range(1, args.scan_max + 1), bauds):
                 return
         sys.exit(1)
     if args.list or not args.port:
@@ -302,7 +310,7 @@ def main():
     if args.check_bridge:
         sys.exit(0 if check_bridge(args.port) else 1)
     if args.scan:
-        sys.exit(0 if scan(args.port, range(1, args.scan_max + 1)) else 1)
+        sys.exit(0 if scan(args.port, range(1, args.scan_max + 1), bauds) else 1)
 
     sensor = Sensor(args.port, args.baud, args.address, verbose=args.diagnose,
                     rts=args.rts == "on")
