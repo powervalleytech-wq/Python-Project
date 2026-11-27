@@ -10,7 +10,10 @@ Wiring (sensor -> shield):
     V+  -> 12V   (the sensor needs 12 V; make sure the shield's 12V pin is powered)
     GND -> GND
 
-The shield sits on the LattePanda's onboard Arduino (ATmega32U4, "LattePanda
+DFR0779 RS485 shield: it is wired to the LattePanda's own UART and shows up as
+COM1, so no Arduino is needed:  python rs485_temp_humidity.py --port COM1 --scan
+
+Other shields that sit on the LattePanda's onboard Arduino (ATmega32U4, "LattePanda
 Leonardo"), so the PC cannot reach the RS485 bus directly. Upload
 rs485_bridge/rs485_bridge.ino to the Leonardo first (Arduino IDE: Board =
 Arduino Leonardo), close the Arduino IDE, then run this script on the
@@ -108,14 +111,19 @@ def decode(registers: list) -> tuple:
 
 class Sensor:
     def __init__(self, port: str, baud: int, address: int, timeout: float = 1.0,
-                 verbose: bool = False):
+                 verbose: bool = False, rts: bool = True):
         self.address = address
         self.timeout = timeout
         self.verbose = verbose
         self.last_reply = b""
         self.late_bytes = b""
-        self.ser = serial.Serial(port, baud, bytesize=8, parity="N", stopbits=1,
+        # RTS is set before opening: some RS485 boards use it as the
+        # send/listen switch, and the wrong level blocks every reply.
+        self.ser = serial.Serial(baudrate=baud, bytesize=8, parity="N", stopbits=1,
                                  timeout=0.05)
+        self.ser.rts = rts
+        self.ser.port = port
+        self.ser.open()
         # The Leonardo bridge needs a moment after the port opens.
         time.sleep(0.5)
         self.ser.reset_input_buffer()
@@ -199,10 +207,10 @@ def check_bridge(port: str) -> bool:
 def scan(port: str, addresses) -> bool:
     print("Scanning (Ctrl+C to stop)...")
     heard_anything = False
-    for baud in SCAN_BAUDS:
-        print(f"  {baud} baud ...")
+    for baud, rts in [(b, r) for b in SCAN_BAUDS for r in (True, False)]:
+        print(f"  {baud} baud, RTS {'on' if rts else 'off'} ...")
         try:
-            sensor = Sensor(port, baud, DEFAULT_ADDRESS, timeout=1.0)
+            sensor = Sensor(port, baud, DEFAULT_ADDRESS, timeout=1.0, rts=rts)
         except (serial.SerialException, OSError) as e:
             print(f"    cannot open {port}: {e}")
             return False
@@ -223,7 +231,8 @@ def scan(port: str, addresses) -> bool:
                     continue
                 print(f"Found sensor: address {addr}, {baud} baud -> "
                       f"{temp:.1f} C, {hum:.1f} %RH")
-                print(f"Run: python {sys.argv[0]} --port {port} --baud {baud} --address {addr}")
+                print(f"Run: python {sys.argv[0]} --port {port} --baud {baud} --address {addr}"
+                      f"{'' if rts else ' --rts off'}")
                 return True
         finally:
             sensor.close()
@@ -231,9 +240,8 @@ def scan(port: str, addresses) -> bool:
         print("No valid reply, but bytes did come back (see above): the bus is alive. "
               "Try swapping A and B, and send these bytes for analysis.")
     else:
-        print("Not a single byte came back at any baud. Check: 12 V really reaches the "
-              "sensor (measure V+ to GND), the port is the Leonardo's, the bridge sketch is "
-              "uploaded, the shield's switches, and try swapping A and B.")
+        print("Not a single byte came back. Check: the port is the RS485 board's "
+              "(COM1 for the DFR0779 shield), 12 V at the sensor, and try swapping A and B.")
     return False
 
 
@@ -267,6 +275,8 @@ def main():
     ap.add_argument("--scan-max", type=int, default=10, help="highest address to try in --scan (default 10)")
     ap.add_argument("--check-bridge", action="store_true",
                     help="check that the Leonardo bridge sketch is running on --port")
+    ap.add_argument("--rts", choices=("on", "off"), default="on",
+                    help="RTS line level; some RS485 boards use it for direction (default on)")
     ap.add_argument("--diagnose", action="store_true", help="print raw bytes sent and received")
     ap.add_argument("--selftest", action="store_true", help="test the protocol code without hardware")
     args = ap.parse_args()
@@ -294,7 +304,8 @@ def main():
     if args.scan:
         sys.exit(0 if scan(args.port, range(1, args.scan_max + 1)) else 1)
 
-    sensor = Sensor(args.port, args.baud, args.address, verbose=args.diagnose)
+    sensor = Sensor(args.port, args.baud, args.address, verbose=args.diagnose,
+                    rts=args.rts == "on")
     csv_file = writer = None
     if args.csv:
         csv_file = open(args.csv, "a", newline="")
