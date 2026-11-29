@@ -10,3 +10,7 @@ NI-DAQ (3 channels - AI0, AI1, AI2):
 RS485 Temperature & Humidity sensor (DFRobot SEN0438 on the DFR0779 RS485 shield, COM4, address 2):
 1) Run: python rs485_temp_humidity.py
    (CSV log: python rs485_temp_humidity.py --csv th_log.csv)
+
+RS485 Temperature & Humidit Sensor:
+1) Run: python rs485_temp_humidity.py
+   (CSV log: python rs485_temp_humidity.py --csv th_log.csv)
