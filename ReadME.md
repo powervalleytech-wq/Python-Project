@@ -11,6 +11,3 @@ RS485 Temperature & Humidity sensor (DFRobot SEN0438 on the DFR0779 RS485 shield
 1) Run: python rs485_temp_humidity.py
    (CSV log: python rs485_temp_humidity.py --csv th_log.csv)
 
-RS485 Temperature & Humidit Sensor:
-1) Run: python rs485_temp_humidity.py
-   (CSV log: python rs485_temp_humidity.py --csv th_log.csv)
