@@ -207,6 +207,25 @@ def check_bridge(port: str) -> bool:
     return False
 
 
+def tx_test(port: str, seconds: float = 10.0):
+    """Drive the bus so a multimeter on A-B shows whether this port reaches the shield."""
+    print("Put a multimeter (DC volts) on the shield's A (red probe) and B (black probe).")
+    for rts in (True, False):
+        print(f"\nIDLE for {seconds:.0f} s - note the voltage...")
+        time.sleep(seconds)
+        print(f"SENDING with RTS {'on' if rts else 'off'} for {seconds:.0f} s - note the voltage...")
+        with serial.Serial(baudrate=9600, timeout=0) as ser:
+            ser.rts = rts
+            ser.port = port
+            ser.open()
+            end = time.monotonic() + seconds
+            while time.monotonic() < end:
+                ser.write(b"\x00" * 96)  # mostly '0' bits: pulls A below B
+                ser.flush()
+    print("\nDone. If the voltage never changed between IDLE and SENDING, this port is "
+          "not connected to the shield's RS485 transmitter.")
+
+
 def scan(port: str, addresses, bauds=SCAN_BAUDS) -> bool:
     print("Scanning (Ctrl+C to stop)...")
     heard_anything = False
@@ -284,6 +303,8 @@ def main():
                     help="check that the Leonardo bridge sketch is running on --port")
     ap.add_argument("--rts", choices=("on", "off"), default="on",
                     help="RTS line level; some RS485 boards use it for direction (default on)")
+    ap.add_argument("--tx-test", action="store_true",
+                    help="drive the bus so you can see with a multimeter on A-B if --port reaches the shield")
     ap.add_argument("--diagnose", action="store_true", help="print raw bytes sent and received")
     ap.add_argument("--selftest", action="store_true", help="test the protocol code without hardware")
     args = ap.parse_args()
@@ -306,6 +327,9 @@ def main():
         if not args.port:
             print("Give the port with --port. Available ports:")
         list_ports()
+        return
+    if args.tx_test:
+        tx_test(args.port)
         return
     if args.check_bridge:
         sys.exit(0 if check_bridge(args.port) else 1)
