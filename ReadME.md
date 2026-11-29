@@ -6,7 +6,7 @@ IMU:
 
 NI-DAQ (3 channels - AI0, AI1, AI2):
 1) Run this command: python ni_usb6000_read_ai.py --csv ai_log.csv
-RS485 Temperature & Humidity sensor (DFRobot, via RS485 shield on the onboard Leonardo):
-1) Upload rs485_bridge/rs485_bridge.ino (Board: Arduino Leonardo). Close Arduino.
-2) Run: python rs485_temp_humidity.py --port COM3   (DFR0779 shield: skip step 1, use --port COM1)
-   (no reply? run: python rs485_temp_humidity.py --port COM3 --scan)
+
+RS485 Temperature & Humidity sensor (DFRobot SEN0438 on the DFR0779 RS485 shield, COM4, address 2):
+1) Run: python rs485_temp_humidity.py
+   (CSV log: python rs485_temp_humidity.py --csv th_log.csv)

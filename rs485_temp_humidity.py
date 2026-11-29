@@ -11,7 +11,8 @@ Wiring (sensor -> shield):
     GND -> GND
 
 DFR0779 RS485 shield: it is wired to the LattePanda's own UART and shows up as
-COM1, so no Arduino is needed:  python rs485_temp_humidity.py --port COM1 --scan
+COM4 on the LattePanda 3 Delta, so no Arduino is needed. Tested: sensor at
+address 2, 9600 baud, read with:  python rs485_temp_humidity.py
 
 Other shields that sit on the LattePanda's onboard Arduino (ATmega32U4, "LattePanda
 Leonardo"), so the PC cannot reach the RS485 bus directly. Upload
@@ -40,7 +41,7 @@ Usage:
     python rs485_temp_humidity.py --port COM3 --once
     python rs485_temp_humidity.py --port COM3 --check-bridge  # is the bridge sketch running?
     python rs485_temp_humidity.py --port COM3 --scan       # find address / baud
-    python rs485_temp_humidity.py --scan                   # try every serial port
+    python rs485_temp_humidity.py --port all --scan        # try every serial port
     python rs485_temp_humidity.py --port COM3 --diagnose   # show raw bytes
     python rs485_temp_humidity.py --selftest               # no hardware needed
 """
@@ -59,7 +60,8 @@ except ImportError:  # allow --selftest without pyserial
     serial = None
 
 DEFAULT_BAUD = 9600
-DEFAULT_ADDRESS = 1
+DEFAULT_ADDRESS = 2  # this sensor's DIP switch setting (found with --scan)
+DEFAULT_PORT = "COM4"  # DFR0779 RS485 shield on the LattePanda 3 Delta
 REG_START = 0x0000      # humidity, then temperature
 REG_COUNT = 2
 FUNC_READ_HOLDING = 0x03
@@ -263,7 +265,7 @@ def scan(port: str, addresses, bauds=SCAN_BAUDS) -> bool:
               "Try swapping A and B, and send these bytes for analysis.")
     else:
         print("Not a single byte came back. Check: the port is the RS485 board's "
-              "(COM1 for the DFR0779 shield), 12 V at the sensor, and try swapping A and B.")
+              "(COM4 for the DFR0779 shield), 12 V at the sensor, and try swapping A and B.")
     return False
 
 
@@ -288,7 +290,7 @@ def selftest():
 
 def main():
     ap = argparse.ArgumentParser(description="Read the DFRobot RS485 temperature & humidity sensor")
-    ap.add_argument("--port", help="serial port, e.g. COM3 or /dev/ttyACM0")
+    ap.add_argument("--port", default=DEFAULT_PORT, help=f"serial port (default {DEFAULT_PORT})")
     ap.add_argument("--baud", type=int, default=DEFAULT_BAUD, help=f"RS485 baud (default {DEFAULT_BAUD})")
     ap.add_argument("--address", type=int, default=DEFAULT_ADDRESS,
                     help=f"Modbus slave address (default {DEFAULT_ADDRESS})")
@@ -315,9 +317,9 @@ def main():
     if serial is None:
         sys.exit("pyserial is not installed: pip install pyserial")
     bauds = ALL_SCAN_BAUDS if args.scan_all_bauds else SCAN_BAUDS
-    if args.scan and not args.port:
+    if args.scan and args.port.lower() == "all":
         ports = [p.device for p in serial.tools.list_ports.comports()]
-        print(f"No --port given: scanning every serial port: {', '.join(ports) or 'none'}")
+        print(f"Scanning every serial port: {', '.join(ports) or 'none'}")
         for port in ports:
             print(f"=== {port} ===")
             if scan(port, range(1, args.scan_max + 1), bauds):
