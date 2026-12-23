@@ -23,16 +23,22 @@ Requirements
 
 Usage
 -----
-    python ni_usb6000_audio_ai4.py                       # record until Ctrl+C -> audio_ai4.wav
-    python ni_usb6000_audio_ai4.py --seconds 10 --out test.wav
+    python ni_usb6000_audio_ai4.py                       # record until Ctrl+C -> D:\\audio_ai4_<date>_<time>.wav
+    python ni_usb6000_audio_ai4.py --seconds 10 --out test.wav   # -> D:\\test.wav
+
+Recordings are saved to the root of the SD card, drive D:\\ (set SAVE_DIR
+below to change it). Each file gets the date and time in its name so earlier
+recordings are never overwritten.
     python ni_usb6000_audio_ai4.py --full-scale 5        # for louder signals (up to +/-5 V)
 """
 
 import argparse
+import os
 import sys
 import time
 import wave
 from array import array
+from datetime import datetime
 
 try:
     import nidaqmx
@@ -45,6 +51,7 @@ PRODUCT_TYPE = "USB-6000"
 CHANNEL = "ai4"
 RATE = 10000.0     # samples per second = the USB-6000 maximum (one channel)
 BLOCK_SECONDS = 0.1  # read 0.1 s (1000 samples) at a time
+SAVE_DIR = "D:\\"   # SD card root on the LattePanda - WAV files are saved here
 
 
 def find_device(name=None):
@@ -132,7 +139,9 @@ def record(device, out_path, seconds, full_scale):
 
 def main():
     p = argparse.ArgumentParser(description="Record AI4 of an NI USB-6000 at 10 kS/s to a WAV file.")
-    p.add_argument("--out", default="audio_ai4.wav", help="Output WAV file (default audio_ai4.wav)")
+    p.add_argument("--out", default=None,
+                   help=f"Output WAV file name, saved in {SAVE_DIR} "
+                        f"(default: audio_ai4_<date>_<time>.wav)")
     p.add_argument("--seconds", type=float, default=None,
                    help="Recording length in seconds (default: until Ctrl+C)")
     p.add_argument("--full-scale", type=float, default=2.0,
@@ -143,9 +152,16 @@ def main():
     if not 0 < args.full_scale <= 10:
         sys.exit("--full-scale must be between 0 and 10 V.")
 
+    if not os.path.isdir(SAVE_DIR):
+        sys.exit(f"Drive {SAVE_DIR} not found. Is the SD card inserted?")
+    name = args.out or f"audio_ai4_{datetime.now():%Y%m%d_%H%M%S}.wav"
+    if not name.lower().endswith(".wav"):
+        name += ".wav"
+    out_path = os.path.join(SAVE_DIR, os.path.basename(name))
+
     device = find_device(args.device)
     try:
-        record(device, args.out, args.seconds, args.full_scale)
+        record(device, out_path, args.seconds, args.full_scale)
     except nidaqmx.errors.DaqError as e:
         sys.exit(f"DAQmx error: {e}\n(Is ni_usb6000_read_ai.py still running? "
                  f"The USB-6000 runs one analog-input task at a time.)")
