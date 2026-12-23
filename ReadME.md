@@ -4,6 +4,13 @@ IMU:
 1) Run imu_bridge.ino first. Close Arduino.
 2) Run: python waveshare_10dof_imu.py --port COM3
 
+Arduino analog input A6 (pin marked D4, 0-5 V):
+1) Disconnect the IMU's yellow wire from D0.
+2) Upload the Arduino IDE example File > Examples > Firmata > StandardFirmata (Board: Arduino Leonardo). Close Arduino.
+3) Run: python read_a6.py --port COM3
+   (CSV log: python read_a6.py --port COM3 --csv a6_log.csv)
+Note: this replaces imu_bridge.ino. To use the IMU again, upload imu_bridge.ino, then reconnect the yellow wire.
+
 NI-DAQ (3 channels - AI0, AI1, AI2):
 1) Run this command: python ni_usb6000_read_ai.py --csv ai_log.csv
 
