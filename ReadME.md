@@ -4,6 +4,14 @@ IMU:
 1) Run imu_bridge.ino first. Close Arduino.
 2) Run: python waveshare_10dof_imu.py --port COM3
 
+IMU and Arduino analog input A6 at the same time (A6 = pin marked D4, 0-5 V):
+1) Upload imu_a6_bridge/imu_a6_bridge.ino instead of imu_bridge.ino. Close Arduino.
+2) Run: python imu_a6_reader.py --port COM3   (instead of waveshare_10dof_imu.py, not next to it)
+   (CSV log: python imu_a6_reader.py --port COM3 --csv imu_a6_log.csv)
+
+Arduino analog input A6 only, without the IMU (same sketch, imu_a6_bridge.ino):
+1) Run: python imu_a6_reader.py --port COM3 --a6-only
+
 NI-DAQ (3 channels - AI0, AI1, AI2):
 1) Run this command: python ni_usb6000_read_ai.py --csv ai_log.csv
 
