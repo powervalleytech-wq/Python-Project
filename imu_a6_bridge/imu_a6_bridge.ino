@@ -4,7 +4,7 @@
 // onboard Arduino (ATmega32U4, shows up in Windows as "LattePanda Leonardo", e.g. COM3).
 //
 // Arduino IDE: Tools -> Board -> Arduino Leonardo, Tools -> Port -> the Leonardo's COM port.
-// Then read the IMU with:  python waveshare_10dof_imu.py --port COM3
+// Then read the IMU and A6 with:  python imu_a6_reader.py --port COM3
 //
 // Wiring (IMU cable colours; tested on hardware: yellow carries the IMU's data.
 // The wiki labels yellow "RXD" and blue "TXD": the pin each wire goes TO):
@@ -17,7 +17,7 @@
 // Analog input: signal -> A6, which is the pin marked D4 on a Leonardo (0-5 V only, GND shared).
 //   Sent to the PC 10 times a second as a text line, e.g. "A6=512" (raw 0-1023;
 //   volts = raw * 5.0 / 1023). Lines are only inserted between IMU packets, and contain
-//   no 0x49 byte (the packet start code), so waveshare_10dof_imu.py can tell them apart.
+//   no 0x49 byte (the packet start code), so waveshare_10dof_imu.py skips over them.
 //
 // Never connect the IMU to the LattePanda's RS232 header (COM1): it uses RS-232 voltages.
 

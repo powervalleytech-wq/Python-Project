@@ -31,10 +31,6 @@ Leonardo") as a bridge. Upload imu_bridge/imu_bridge.ino to it first.
     Read it on the Leonardo's own port, e.g. COM3. The IMU-side baud rate is
     set in the sketch, so --baud has no effect through the bridge.
 
-Analog input A6 at the same time as the IMU: upload imu_a6_bridge/imu_a6_bridge.ino
-instead of imu_bridge.ino. Signal (0-5 V only) -> A6, the pin marked D4; share GND.
-The readings then show up here as "A6" and in the CSV columns a6_raw and a6_volts.
-
 Auto-detect probes every serial port for IMU packets, so --port is optional.
 On Linux add your user to the "dialout" group once so you can open the port
 without sudo:  sudo usermod -aG dialout $USER   (then log out and back in)
@@ -59,7 +55,6 @@ Serial protocol (115200 8N1), from Waveshare's IMU serial library:
 import argparse
 import csv
 import math
-import re
 import struct
 import sys
 import time
@@ -84,10 +79,6 @@ SCALE_PRESSURE = 2000 / 8388608       # hPa
 SCALE_HEIGHT = 9000 / 8388608         # m
 SCALE_QUAT = 1 / 32768
 SCALE_ANGLE = 180 / 32768             # deg
-SCALE_A6 = 5.0 / 1023                 # V, Arduino 10-bit ADC with its 5 V supply as reference
-
-A6_LINE = re.compile(rb"A6=(\d{1,4})\r\n")  # sent between IMU packets by imu_a6_bridge.ino
-A6_MAX_AGE = 1.0                      # s, older A6 values are not reported
 
 # Subscription tag bits: which fields are included in a 0x11 report
 TAG_ACCEL = 0x0001          # acceleration without gravity
@@ -112,7 +103,6 @@ class ImuReading:
     altitude: float = None       # m
     quaternion: tuple = None     # (w, x, y, z)
     euler: tuple = None          # (roll, pitch, yaw) deg
-    a6_raw: int = None           # Arduino pin A6, 0-1023 (imu_a6_bridge.ino only)
     host_time: float = field(default_factory=time.time)
 
 
@@ -127,23 +117,6 @@ class PacketParser:
 
     def __init__(self):
         self._buf = bytearray()
-        self._text = bytearray()  # recent bytes that are not part of a packet
-        self._a6 = None
-        self._a6_time = 0.0
-
-    @property
-    def a6_raw(self):
-        """Latest A6 value, or None if none arrived recently."""
-        return self._a6 if time.monotonic() - self._a6_time <= A6_MAX_AGE else None
-
-    def _skip(self, count):
-        """Drop bytes that are not part of a packet, picking out A6 lines."""
-        self._text += self._buf[:count]
-        del self._buf[:count]
-        end = 0
-        for m in A6_LINE.finditer(self._text):
-            self._a6, self._a6_time, end = int(m[1]), time.monotonic(), m.end()
-        del self._text[:max(end, len(self._text) - 16)]
 
     def feed(self, data: bytes):
         self._buf.extend(data)
@@ -151,14 +124,14 @@ class PacketParser:
         while True:
             start = self._buf.find(PKT_BEGIN)
             if start < 0:
-                self._skip(len(self._buf))
+                self._buf.clear()
                 break
-            self._skip(start)
+            del self._buf[:start]
             if len(self._buf) < 3:
                 break
             address, length = self._buf[1], self._buf[2]
             if address == BROADCAST_ADDR or length == 0 or length > MAX_RX_BODY:
-                self._skip(1)  # not a real start code, resync
+                del self._buf[0]  # not a real start code, resync
                 continue
             total = length + 5
             if len(self._buf) < total:
@@ -169,7 +142,7 @@ class PacketParser:
                 bodies.append(body)
                 del self._buf[:total]
             else:
-                self._skip(1)
+                del self._buf[0]
         return bodies
 
 
@@ -247,9 +220,7 @@ class Waveshare10DofImu:
             for body in self.parser.feed(data):
                 last_packet = time.monotonic()
                 if body[0] == 0x11 and len(body) >= 7:
-                    reading = parse_report(body)
-                    reading.a6_raw = self.parser.a6_raw
-                    yield reading
+                    yield parse_report(body)
             if time.monotonic() - last_packet > no_data_timeout:
                 raise TimeoutError(f"no data from the IMU for {no_data_timeout:.0f} s")
 
@@ -312,12 +283,6 @@ def diagnose(device: str, baudrate: int = BAUDRATE, seconds: float = 5.0):
                     print(data.hex(" "))
         ser.write(build_packet(b"\x18"))  # auto-report off again
     print(f"\nReceived {total} bytes, {packets} valid IMU packets.")
-    received, a6_lines = A6_LINE.subn(b"", received)
-    if a6_lines:
-        print(f"Also received {a6_lines} readings of analog input A6.")
-        # Judge the IMU's wiring on its own bytes only. A few leftover bytes are just
-        # A6 lines cut off at the start or end of the listening time.
-        total = len(received) if len(received) > 16 else 0
     if not packets and build_packet(b"\x03")[-8:] in received:
         print("These are the commands this program sent, coming straight back: the\n"
               "port's TX is wired to its own RX (loopback). The port works; connect the IMU.")
@@ -378,11 +343,6 @@ def selftest():
     assert math.isclose(r.pressure, 1013.25, abs_tol=0.01)
     assert math.isclose(r.altitude, -12.5, abs_tol=0.01)
     assert math.isclose(r.euler[0], 45, abs_tol=0.01) and math.isclose(r.euler[2], -90, abs_tol=0.01)
-    assert parser.a6_raw is None
-    # A6 lines between packets, one of them split across two reads
-    assert len(parser.feed(frame + b"A6=512\r\n" + frame + b"A6=10")) == 2
-    assert parser.a6_raw == 512
-    assert len(parser.feed(b"23\r\n" + frame)) == 1 and parser.a6_raw == 1023
     print("selftest passed")
 
 
@@ -423,7 +383,7 @@ def main():
         writer = csv.writer(log)
         writer.writerow(["host_time", "imu_ms", "ax", "ay", "az", "gx", "gy", "gz",
                          "mx", "my", "mz", "temp_c", "pressure_hpa", "altitude_m",
-                         "qw", "qx", "qy", "qz", "roll", "pitch", "yaw", "a6_raw", "a6_volts"])
+                         "qw", "qx", "qy", "qz", "roll", "pitch", "yaw"])
 
     last_print = 0.0
     try:
@@ -432,18 +392,14 @@ def main():
                 writer.writerow([f"{r.host_time:.3f}", r.timestamp_ms,
                                  *(r.accel_gravity or [""] * 3), *(r.gyro or [""] * 3),
                                  *(r.mag or [""] * 3), r.temperature, r.pressure, r.altitude,
-                                 *(r.quaternion or [""] * 4), *(r.euler or [""] * 3),
-                                 *(("", "") if r.a6_raw is None else
-                                   (r.a6_raw, f"{r.a6_raw * SCALE_A6:.4f}"))])
+                                 *(r.quaternion or [""] * 4), *(r.euler or [""] * 3)])
             if r.host_time - last_print >= 0.1:  # refresh the console at 10 Hz
                 last_print = r.host_time
                 print(f"t={r.timestamp_ms:>9} ms | "
                       f"Acc[m/s2] {fmt(r.accel_gravity)} | Gyro[deg/s] {fmt(r.gyro)} | "
                       f"Mag[uT] {fmt(r.mag, 1)} | "
                       f"RPY[deg] {fmt(r.euler)} | "
-                      f"T/P/Alt {fmt((r.temperature, r.pressure, r.altitude)) if r.pressure is not None else '-'}"
-                      + ("" if r.a6_raw is None else
-                         f" | A6 {r.a6_raw:4d} {r.a6_raw * SCALE_A6:6.3f} V"))
+                      f"T/P/Alt {fmt((r.temperature, r.pressure, r.altitude)) if r.pressure is not None else '-'}")
     except KeyboardInterrupt:
         print("\nStopping.")
     except TimeoutError as e:
